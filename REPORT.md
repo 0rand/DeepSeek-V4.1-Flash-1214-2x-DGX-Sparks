@@ -302,3 +302,41 @@ Current-process `spill_written_total=0` because the recovered file was written b
 - Current live session state at inspection: 17 RAM entries, `213,512,112` bytes bounded, `546,680,320` bytes KV,
   16 RAM resumes, plus one recovered spill file (`77,889,536` bytes per rank) from the previous process; current
   process has `spill_written_total=0`, `spill_entries=1`, `spill_recovery_total{outcome="recovered"}=1`.
+
+## 13. Upstream MiaAI merge/rebase and cuBLAS investigation (2026-12-15)
+
+- Fetched `mia` (`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`) and `origin` (`ashhart/TensorFold`).
+  MiaAI `main` advanced from our base `f740dc9` to `f0e2a37` with two commits from today:
+  - `209f390` — lower default `FLOOR_GIB` / `FLOOR_HARD_GIB` / `SERVE_DIP_GIB` to `3.5 / 2.0 / 2.0` for 2M pool +
+    vision.
+  - `f0e2a37` — release vision CUDA cache after each request, lower `MEMGUARD_GIB` to `2.0`, add
+    `VISION_ON_WORKER=1` worker vision sidecar support.
+- Committed the telemetry work as `67f4daf` on `main-0rand`, preserved it at local backup branch
+  `backup/main-0rand-pre-rebase`, and rebased it onto `mia/main` (`f0e2a37`) instead of cherry-picking. The rebased
+  commit is `42ec205`; `main-0rand` history is now `f740dc9 -> 209f390 -> f0e2a37 -> 42ec205`. Not pushed.
+- Resolved rebase conflicts in `CHANGELOG.md`, `start.sh`, `stop.sh`, and `tools/vision/vision_encoder.py`:
+  - Kept both upstream vision-cache release/worker-vision changes and the telemetry metrics lifecycle.
+  - `vision_encoder.py` now deletes per-image tensors and runs `gc.collect()` + `torch.cuda.empty_cache()` after
+    each request while retaining per-image metrics timing, `vision_encode_seconds`, `vision_images_total`, and
+    memory sampling.
+  - `start.sh` supports `VISION_ON_WORKER=1` with worker vision metrics mount/key args, copies the worker metrics
+    key when either worker metrics or worker vision metrics need it, and cleans worker vision on startup failure.
+  - `stop.sh` removes vision containers on head and workers plus worker metrics key copies.
+  - `scripts/config.sh` auto-merged upstream vision/floor/memguard defaults with our metrics/session settings;
+    `prepared_state` now includes `VISION_ON_WORKER`; prepared marker refreshed.
+- Verification after rebase: `bash -n` and `py_compile` pass; 40 lifecycle/exact/credential/vision unit tests pass;
+  `tools/selftest.py` PASS (47 expectations); `DRY_RUN=1 ./start.sh` shows `Ready:` and
+  `TF_DSV41_SESSION_RAM_MIB=25` for both ranks; `VISION_ON_WORKER=1 DRY_RUN=1 ./start.sh` shows the worker vision
+  sidecar on `192.168.0.88:18950` with metrics `127.0.0.1:18951`. Live stack was not restarted and remains healthy.
+- cuBLAS error upstream check:
+  - MiaAI issues #36 (rank-0 cuBLASLt segfault on 1017) and #65 (`MissingTritonVariant` on 1017) were closed on
+    2026-12-14 as part of the 1017-to-1214 transition; no open MiaAI issue or PR matches
+    `CUBLAS_STATUS_INTERNAL_ERROR` / `CublasFailed` on 1214. Open MiaAI PRs are #164 (session slots config), #166
+    (vision startup timeout/max effort/1017 text), and #167 (docs); none fixes the cuBLAS error.
+  - TensorFold `origin/main` is at `5d8c861b3` (2026-12-15) with many recent commits, but no commit after our base
+    `83b5b7f1` touches `zig/src/cuda/cublaslt.zig` or `zig/src/families/deepseek_v41/plain_blas.zig`, and no
+    commit/issue/PR mentions `CUBLAS_STATUS_INTERNAL_ERROR` or `CublasFailed`. The closest recent dsv41 CUDA changes
+    are `26fdc9d98` (release made mv pipelines on load failure), `37ae75b0c` (parallel shadow-slot draft tree
+    verification), `d08b2d379` (bulk RoCE/MoE bounds), and `785edd3d3` (paired prompt rows); none is a cuBLAS fix.
+  - Conclusion: no upstream fix for our rank-1 `CUBLAS_STATUS_INTERNAL_ERROR (14)` was found in current MiaAI main
+    or TensorFold upstream. A new 1214 issue with our saved rank-1 log/error would be needed upstream.
