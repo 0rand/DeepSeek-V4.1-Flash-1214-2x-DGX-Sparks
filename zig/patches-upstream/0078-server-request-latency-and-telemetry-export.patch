@@ -1,0 +1,960 @@
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 1661d360..6dcf4395 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -507,7 +507,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     if (stops_opt.strings.len > 0) request.stop = .{ .ctx = &stop_hook, .check = StopHook.check };
+     if (request.drafts) request.copy_codec = copy_codec.of(&srv.text);
+     request.return_progress = request.return_progress and sink != null and sink.?.progress != null; // a stream that shows it
+-    var box: Mailbox = .{ .io = io, .gpa = srv.gpa };
++    var box: Mailbox = .{ .io = io, .gpa = srv.gpa, .metrics = &srv.metrics };
+     defer box.deinit();
+     if (sink != null) request.unread = &box.unread; // a streamed reply's reader can fall behind; a whole one cannot
+     const id = srv.next_id.fetchAdd(1, .monotonic);
+@@ -527,6 +527,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
++    defer srv.metrics.outputFinished(io, &gen.output);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+     if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
+     const result: Failure!Reply = blk: {
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index a38dbecc..f4a8a52f 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -12,6 +12,7 @@ const tool_ernie = @import("tool_ernie.zig");
+ const log = @import("log.zig");
+ const cached_tokens = @import("cached_tokens.zig");
+ const clock = @import("clock.zig");
++const request_metrics = @import("request_metrics.zig");
+ const Server = @import("server.zig").Server;
+ const Mailbox = @import("mailbox.zig").Mailbox;
+ const Cx = @import("errors.zig").Cx;
+@@ -84,6 +85,8 @@ pub const Generation = struct {
+     last_ns: ?i96 = null,
+     reason: ?[]const u8 = null, // the server ended the reply (a stop string, the length) before the engine said so
+     engine_done: bool = false,
++    output: request_metrics.Output = .{},
++    disconnect_noted: bool = false,
+     consumed: usize = 0,
+     chunk_index: usize = 0,
+     lp: ?@import("logprob_parts.zig").Live = null, // the request asked for logprobs: its rows, copied with each round
+@@ -234,11 +237,16 @@ pub const Generation = struct {
+     }
+ 
+     pub fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
++        const started = nowNs(g.srv.io);
++        const tools = request_metrics.openingTools(delta);
+         sink.call(sink.ctx, delta) catch {
++            g.output.observe(started, nowNs(g.srv.io), false, tools);
+             g.cancel();
+             return error.Cancelled;
+         };
+-        g.wrote_ns = nowNs(g.srv.io);
++        const completed = nowNs(g.srv.io);
++        g.output.observe(started, completed, true, tools);
++        g.wrote_ns = completed;
+     }
+ 
+     /// A new prompt progress count to the sink; a client that leaves cancels the reply.
+@@ -257,7 +265,10 @@ pub const Generation = struct {
+     pub fn cancel(g: *Generation) void {
+         if (!g.engine_done) g.srv.engine.cancel(g.id);
+         g.drain();
+-        if (g.box.reason == .cancelled and g.reason == null) g.srv.metrics.disconnected(g.srv.io);
++        if (!g.disconnect_noted and g.box.reason == .cancelled and g.reason == null) {
++            g.disconnect_noted = true;
++            g.srv.metrics.disconnected(g.srv.io);
++        }
+     }
+ 
+     /// Waits for the engine's own end, so the request it holds may be freed.
+@@ -434,6 +445,8 @@ pub const Generation = struct {
+         try runtime.put(a, "engine", .{ .string = g.srv.info.name });
+         try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
+         try runtime.put(a, "seconds", .{ .float = @max(0, decode_s) }); // the reply's decode seconds, as tokens_per_second divides them
++        try request_metrics.putRuntime(a, runtime, &m.stats, &g.output);
++        try runtime.put(a, "time_per_output_token_seconds", if (g.srv.metrics.tpotValue(g.first_ns, g.last_ns, g.collected.items.len)) |value| .{ .float = value } else .null);
+         try @import("grammar_metrics.zig").put(a, runtime, m.stats.grammar);
+         if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // TF_Q27_PROFILE only
+         if (m.stats.memory_version) |v| try runtime.put(a, "memory_version", try json.intValue(a, v)); // --slide only
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index feb68ed9..d41787f3 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -191,7 +191,7 @@ pub const flags = [_]Flag{
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+ pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
+-    (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
++    [_][]const u8{ "TF_METRICS_HOST", "TF_METRICS_PORT", "TF_METRICS_KEY_FILE" } ++ (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
+ 
+diff --git a/zig/src/server/load_metrics.zig b/zig/src/server/load_metrics.zig
+index 17777d8a..e192420c 100644
+--- a/zig/src/server/load_metrics.zig
++++ b/zig/src/server/load_metrics.zig
+@@ -38,6 +38,22 @@ pub fn render(w: *std.Io.Writer, s: ledger.Snapshot, id: Identity) !void {
+         try family(w, "requests_waiting_by_reason", "gauge", "Queued requests by the one wait reason each holds; they sum to requests_waiting.");
+         for (std.enums.values(reasons.Wait)) |x|
+             try w.print("{s}requests_waiting_by_reason{{reason=\"{s}\"}} {d}\n", .{ prefix, @tagName(x), r.waiting_by_reason[@backingInt(x)] });
++        try family(w, "requests_finished_total", "counter", "Accepted engine requests reaching one terminal outcome; counted once at that transition.");
++        for (std.enums.values(ledger.terminal.Outcome)) |outcome|
++            try w.print("{s}requests_finished_total{{outcome=\"{s}\"}} {d}\n", .{ prefix, @tagName(outcome), r.finished[@intFromEnum(outcome)] });
++        try family(w, "request_cancellations_total", "counter", "Cancelled engine requests by terminal phase and producer source; not cancellation signals.");
++        for (std.enums.values(ledger.terminal.Phase)) |phase| {
++            for ([_][]const u8{ "engine_cancel", "shutdown" }, 0..) |source, idx| {
++                try w.print("{s}request_cancellations_total{{phase=\"{s}\",source=\"{s}\"}} {d}\n", .{ prefix, @tagName(phase), source, r.cancellations[@intFromEnum(phase)][idx] });
++            }
++        }
++        try family(w, "stream_states", "gauge", "Admitted logical streams by current state; queue count remains separate.");
++        try w.print("{s}stream_states{{state=\"prefill\"}} {d}\n", .{ prefix, r.prefill });
++        try w.print("{s}stream_states{{state=\"decode\"}} {d}\n", .{ prefix, r.decode });
++        try w.print("{s}stream_states{{state=\"paused\"}} {d}\n", .{ prefix, r.paused });
++        if (r.prefill_total) |total| try gauge(w, "prefill_total_tokens", "gauge", "Logical prompt tokens in the reported foreground workset.", total);
++        if (r.prefill_processed) |processed| try gauge(w, "prefill_processed_tokens", "gauge", "Logical prompt tokens processed in the reported foreground workset.", processed);
++        try gauge(w, "prefill_workset_revision", "counter", "Revision of the foreground workset composition.", r.workset_revision);
+         try gauge(w, "restore_fallbacks_total", "counter", "Requests whose saved prefix could not be restored: they prefilled from zero and were served.", r.restore_fallbacks);
+         try gauge(w, "waiting_prompt_tokens", "gauge", "Prompt tokens of the queued requests, before any kept prefix restores part of them.", r.waiting_prompt_tokens);
+         if (r.filling_left) |left| try gauge(w, "filling_prompt_tokens_left", "gauge", "Prompt tokens still to prefill in the foreground passes filling now.", left);
+@@ -52,6 +68,9 @@ pub fn render(w: *std.Io.Writer, s: ledger.Snapshot, id: Identity) !void {
+         try w.print("{s}scheduler_tokens_total{{mode=\"decode\"}} {d}\n", .{ prefix, k.decode });
+         try family(w, "prefill_busy_seconds_total", "counter", "Engine seconds in prompt calls whose work was counted in prefill_compute.");
+         try w.print("{s}prefill_busy_seconds_total {d}\n", .{ prefix, @as(f64, @floatFromInt(k.prefill_busy_ns)) / 1e9 });
++        try gauge(w, "prefill_batches_total", "counter", "Shared prefill forward batches counted once, not per layer or rank.", k.prefill_batches);
++        try gauge(w, "prefill_pieces_total", "counter", "Logical prefill pieces completed across prompt passes.", k.prefill_pieces);
++        try gauge(w, "prefill_rows_total", "counter", "Unpadded computed prompt rows counted at their shared-forward boundary.", k.prefill_rows);
+     }
+     if (s.capacity) |c| {
+         try family(w, "kv_capacity_mode", "gauge", "How the engine holds KV state: a window a lane, one page pool, or both; always 1.");
+@@ -85,10 +104,15 @@ fn body(srv: anytype, a: Allocator, snap: ledger.Snapshot, held: bool) Allocator
+     const now_s = @as(f64, @floatFromInt(std.Io.Clock.real.now(srv.io).toNanoseconds())) / 1e9;
+     const name = if (srv.switch_state) |sw| (if (sw.gen) |g| g.name else srv.config.served_name) else srv.config.served_name;
+     const out = try object(a, snap, now_s, name);
++    const vision_enabled = if (srv.idle_manager) |m| m.readInfo(srv).vision != null else srv.info.vision != null;
++    try putVisionBridge(a, out.object, srv.io, vision_enabled);
+     if (srv.switch_state) |sw| try out.object.put(a, "switch", try model_switch.object(a, sw));
+     if (!snap.parked and !held) {
+         const info = if (srv.idle_manager) |m| m.readInfo(srv) else srv.info;
+         try @import("draft_kv.zig").put(a, out.object, info.draft_kv);
++        var status: api.Status = .{};
++        if (srv.idle_manager) |m| m.readStatus(srv, &status, &.{}) else srv.engine.status(&status, &.{});
++        if (status.telemetry) |t| try putTelemetry(a, out.object, t);
+     }
+     return out;
+ }
+@@ -119,6 +143,34 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
+         try o.put(a, "waiting_prompt_tokens", try json.intValue(a, r.waiting_prompt_tokens));
+         if (r.filling_left) |left| try o.put(a, "filling_prompt_tokens_left", try json.intValue(a, left));
+         try o.put(a, "fill_unknown", .{ .bool = r.fill_unknown });
++        const finished = try json.newObject(a);
++        for (std.enums.values(ledger.terminal.Outcome)) |outcome|
++            try finished.put(a, @tagName(outcome), try json.intValue(a, r.finished[@intFromEnum(outcome)]));
++        try o.put(a, "requests_finished", .{ .object = finished });
++        const states = try json.newObject(a);
++        try states.put(a, "prefill", try json.intValue(a, r.prefill));
++        try states.put(a, "decode", try json.intValue(a, r.decode));
++        try states.put(a, "paused", try json.intValue(a, r.paused));
++        try o.put(a, "stream_states", .{ .object = states });
++        const progress = try json.newObject(a);
++        try progress.put(a, "total_tokens", if (r.prefill_total) |n| try json.intValue(a, n) else .null);
++        try progress.put(a, "processed_tokens", if (r.prefill_processed) |n| try json.intValue(a, n) else .null);
++        try progress.put(a, "left_tokens", if (r.filling_left) |n| try json.intValue(a, n) else .null);
++        try progress.put(a, "workset_revision", try json.intValue(a, r.workset_revision));
++        try o.put(a, "prefill_progress", .{ .object = progress });
++        const cancels = try a.alloc(Value, std.enums.values(ledger.terminal.Phase).len * 2);
++        var cancels_len: usize = 0;
++        for (std.enums.values(ledger.terminal.Phase)) |phase| {
++            for ([_][]const u8{ "engine_cancel", "shutdown" }, 0..) |source, idx| {
++                const item = try json.newObject(a);
++                try item.put(a, "phase", .{ .string = @tagName(phase) });
++                try item.put(a, "source", .{ .string = source });
++                try item.put(a, "count", try json.intValue(a, r.cancellations[@intFromEnum(phase)][idx]));
++                cancels[cancels_len] = .{ .object = item };
++                cancels_len += 1;
++            }
++        }
++        try o.put(a, "request_cancellations", .{ .array = cancels[0..cancels_len] });
+     }
+     if (s.capacity) |c| {
+         const cap = try json.newObject(a);
+@@ -147,6 +199,11 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
+         const busy = try json.newObject(a);
+         try busy.put(a, "prefill", try json.intValue(a, k.prefill_busy_ns / 1000));
+         try o.put(a, "busy_us", .{ .object = busy });
++        const work = try json.newObject(a);
++        try work.put(a, "prefill_batches", try json.intValue(a, k.prefill_batches));
++        try work.put(a, "prefill_pieces", try json.intValue(a, k.prefill_pieces));
++        try work.put(a, "prefill_rows", try json.intValue(a, k.prefill_rows));
++        try o.put(a, "work", .{ .object = work });
+     }
+     return .{ .object = o };
+ }
+@@ -187,6 +244,132 @@ fn escaped(w: *std.Io.Writer, text: []const u8) !void {
+     };
+ }
+ 
++/// Additive canonical telemetry Snapshot in /v1/load and /v1/memory; values are copied, never producer pointers.
++pub fn putTelemetry(a: Allocator, o: *json.Object, s: api.telemetry.Snapshot) !void {
++    const t = try json.newObject(a);
++    try t.put(a, "rank", try json.intValue(a, s.rank));
++    try t.put(a, "world", try json.intValue(a, s.world));
++    try t.put(a, "sampled_at_ns", try json.intValue(a, s.sampled_at_ns));
++    try t.put(a, "last_work_ns", try json.intValue(a, s.last_work_ns));
++    try t.put(a, "started_at_ns", try json.intValue(a, s.started_at_ns));
++    try t.put(a, "phase", .{ .string = @tagName(s.phase) });
++    const features = try a.alloc(Value, s.features.len);
++    for (s.features, 0..) |state, i| features[i] = .{ .string = @tagName(state) };
++    try t.put(a, "features", .{ .array = features });
++    if (s.sessions) |x| {
++        const g = try json.newObject(a);
++        inline for (@typeInfo(api.telemetry.Session).@"struct".field_names) |name|
++            try g.put(a, name, try json.intValue(a, @field(x, name)));
++        try t.put(a, "sessions", .{ .object = g });
++    } else try t.put(a, "sessions", .null);
++    if (s.spill) |x| {
++        const g = try json.newObject(a);
++        try g.put(a, "budget_bytes", try json.intValue(a, x.budget_bytes));
++        try g.put(a, "charged_bytes", try json.intValue(a, x.charged_bytes));
++        try g.put(a, "stored_bytes", try json.intValue(a, x.stored_bytes));
++        try g.put(a, "entries", try json.intValue(a, x.entries));
++        try g.put(a, "written_total", try json.intValue(a, x.written_total));
++        try g.put(a, "written_bytes_total", try json.intValue(a, x.written_bytes_total));
++        try g.put(a, "loaded_total", try json.intValue(a, x.loaded_total));
++        try g.put(a, "loaded_tokens_total", try json.intValue(a, x.loaded_tokens_total));
++        try g.put(a, "loaded_bytes_total", try json.intValue(a, x.loaded_bytes_total));
++        try g.put(a, "restores_active", try json.intValue(a, x.restores_active));
++        try g.put(a, "writes_pending", try json.intValue(a, x.writes_pending));
++        try g.put(a, "write_failed_total", try json.intValue(a, x.write_failed_total));
++        try g.put(a, "crc_failed_total", try json.intValue(a, x.crc_failed_total));
++        try g.put(a, "load_failed_total", try json.intValue(a, x.load_failed_total));
++        try g.put(a, "load_unfit_total", try json.intValue(a, x.load_unfit_total));
++        try g.put(a, "disk_free_bytes", if (x.disk_free_bytes) |n| try json.intValue(a, n) else .null);
++        try g.put(a, "disk_free_sampled_at_ns", try json.intValue(a, x.disk_free_sampled_at_ns));
++        try g.put(a, "recovery_recovered_total", try json.intValue(a, x.recovery_recovered_total));
++        try g.put(a, "recovery_rejected_total", try json.intValue(a, x.recovery_rejected_total));
++        try g.put(a, "recovery_invalid_total", try json.intValue(a, x.recovery_invalid_total));
++        try g.put(a, "restore_seconds", try histogramValue(a, x.restore_seconds));
++        try g.put(a, "write_seconds", try histogramValue(a, x.write_seconds));
++        try t.put(a, "spill", .{ .object = g });
++    } else try t.put(a, "spill", .null);
++    if (s.resource) |x| {
++        const g = try json.newObject(a);
++        try g.put(a, "device_held_bytes", try optInt(a, x.device_held_bytes));
++        try g.put(a, "device_peak_bytes", try optInt(a, x.device_peak_bytes));
++        try g.put(a, "process_rss_bytes", try optInt(a, x.process_rss_bytes));
++        try g.put(a, "memory_floor_bytes", try optInt(a, x.memory_floor_bytes));
++        try g.put(a, "memory_headroom_bytes", try optInt(a, x.memory_headroom_bytes));
++        try g.put(a, "sampled_at_ns", try json.intValue(a, x.sampled_at_ns));
++        try g.put(a, "allocation_failures_total", try optInt(a, x.allocation_failures_total));
++        try g.put(a, "admission_failures_total", try optInt(a, x.admission_failures_total));
++        try t.put(a, "resource", .{ .object = g });
++    } else try t.put(a, "resource", .null);
++    try putSnapshotGroup(a, t, "graph", api.telemetry.Graph, s.graph);
++    try putSnapshotGroup(a, t, "engram", api.telemetry.Engram, s.engram);
++    try putSnapshotGroup(a, t, "transport", api.telemetry.Transport, s.transport);
++    try putSnapshotGroup(a, t, "startup", api.telemetry.Startup, s.startup);
++    try o.put(a, "telemetry", .{ .object = t });
++}
++
++fn optInt(a: Allocator, value: ?u64) !Value {
++    return if (value) |n| try json.intValue(a, n) else .null;
++}
++
++fn histogramValue(a: Allocator, h: api.telemetry.Histogram) !Value {
++    const ho = try json.newObject(a);
++    const buckets = try a.alloc(Value, h.buckets.len);
++    for (h.buckets, 0..) |n, i| buckets[i] = try json.intValue(a, n);
++    try ho.put(a, "buckets", .{ .array = buckets });
++    try ho.put(a, "count", try json.intValue(a, h.count));
++    try ho.put(a, "sum_ns", try json.intValue(a, h.sum_ns));
++    return .{ .object = ho };
++}
++
++fn putSnapshotGroup(a: Allocator, parent: *json.Object, key: []const u8, comptime T: type, value: ?T) !void {
++    const x = value orelse {
++        try parent.put(a, key, .null);
++        return;
++    };
++    const g = try json.newObject(a);
++    inline for (@typeInfo(T).@"struct".field_names) |name| {
++        if (comptime (std.mem.eql(u8, name, "restore_seconds") or std.mem.eql(u8, name, "write_seconds") or
++            std.mem.eql(u8, name, "wait_seconds") or std.mem.eql(u8, name, "prepare_seconds") or
++            std.mem.eql(u8, name, "rpc_seconds")))
++        {
++            try g.put(a, name, try histogramValue(a, @field(x, name)));
++        } else if (comptime @typeInfo(@FieldType(T, name)) == .bool) {
++            try g.put(a, name, .{ .bool = @field(x, name) });
++        } else if (@typeInfo(@FieldType(T, name)) == .int) {
++            try g.put(a, name, try json.intValue(a, @field(x, name)));
++        }
++    }
++    try parent.put(a, key, .{ .object = g });
++}
++
++/// Additive /v1/load and /v1/memory bridge snapshot from the same CPU-only producer as /metrics.
++pub fn putVisionBridge(a: Allocator, o: *json.Object, io: std.Io, enabled: bool) !void {
++    if (!enabled) return;
++    const snap = api.media_telemetry.snapshot(io);
++    const panel = try json.newObject(a);
++    try panel.put(a, "sampled_at_ns", try json.intValue(a, snap.sampled_at_ns));
++    try panel.put(a, "last_work_ns", try json.intValue(a, snap.last_work_ns));
++    try panel.put(a, "image", try bridgeOperation(a, snap.image));
++    try panel.put(a, "video", try bridgeOperation(a, snap.video));
++    try o.put(a, "vision_bridge", .{ .object = panel });
++}
++
++fn bridgeOperation(a: Allocator, op: api.media_telemetry.Operation) !json.Value {
++    const o = try json.newObject(a);
++    try o.put(a, "active", try json.intValue(a, op.active));
++    const outcomes = try json.newObject(a);
++    for (std.enums.values(api.media_telemetry.Outcome)) |outcome| {
++        try outcomes.put(a, @tagName(outcome), try json.intValue(a, op.requests[@intFromEnum(outcome)]));
++    }
++    try o.put(a, "requests", .{ .object = outcomes });
++    try o.put(a, "images_total", try json.intValue(a, op.images_total));
++    try o.put(a, "frames_total", try json.intValue(a, op.frames_total));
++    try o.put(a, "rows_total", try json.intValue(a, op.rows_total));
++    try o.put(a, "preparation_seconds", .{ .float = @as(f64, @floatFromInt(op.preparation_ns)) / 1e9 });
++    try o.put(a, "rpc_seconds", .{ .float = @as(f64, @floatFromInt(op.rpc_ns)) / 1e9 });
++    return .{ .object = o };
++}
++
+ test {
+     _ = @import("load_metrics_test.zig");
+ }
+diff --git a/zig/src/server/mailbox.zig b/zig/src/server/mailbox.zig
+index 88e640aa..a633b87f 100644
+--- a/zig/src/server/mailbox.zig
++++ b/zig/src/server/mailbox.zig
+@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
+ pub const Mailbox = struct {
+     io: std.Io,
+     gpa: Allocator,
++    metrics: ?*@import("metrics.zig").Metrics = null,
+     mutex: std.Io.Mutex = .init,
+     cond: std.Io.Condition = .init,
+     audio: usize = 0,
+@@ -30,6 +31,7 @@ pub const Mailbox = struct {
+         const m: *Mailbox = @ptrCast(@alignCast(ctx));
+         m.mutex.lockUncancelable(m.io);
+         defer m.mutex.unlock(m.io);
++        if (m.finished) return; // the terminal snapshot and its aggregation are owned by the first finish event
+         switch (event.*) {
+             .prefilled => |cached| {
+                 m.cached = cached;
+@@ -48,6 +50,7 @@ pub const Mailbox = struct {
+                 m.reason = f.reason;
+                 m.failure_code = f.failure_code;
+                 m.stats = f.stats;
++                if (m.metrics) |metrics| metrics.engineFinished(m.io, &f.stats);
+                 m.widths = m.gpa.dupe(u32, f.stats.prefill_widths) catch &.{};
+                 m.raised = m.gpa.dupe(bool, f.stats.prefill_raised) catch &.{};
+                 m.telemetry = m.gpa.dupe(u8, f.stats.telemetry_json) catch "";
+diff --git a/zig/src/server/memory_routes.zig b/zig/src/server/memory_routes.zig
+index 603f803a..bbb1b5cd 100644
+--- a/zig/src/server/memory_routes.zig
++++ b/zig/src/server/memory_routes.zig
+@@ -47,7 +47,10 @@ fn memoryBody(srv: *Server, a: Allocator) !One {
+         device = srv.engine.memory(false);
+         srv.engine.status(&status, &.{});
+     }
+-    return .{ .code = 200, .value = try snapshotWithCache(a, info, process.read(), device, status.prompt_cache) };
++    const result = One{ .code = 200, .value = try snapshotWithCache(a, info, process.read(), device, status.prompt_cache) };
++    if (status.telemetry) |t| try @import("load_metrics.zig").putTelemetry(a, result.value.object, t);
++    try @import("load_metrics.zig").putVisionBridge(a, result.value.object, srv.io, info.vision != null);
++    return result;
+ }
+ 
+ fn snapshot(a: Allocator, info: api.Info, proc: ?process.Snapshot, device: ?api.Memory) !json.Value {
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index 3f2b9bff..097e7127 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const process = @import("process_memory.zig");
+ const resident = @import("process_resident.zig");
+ const api = @import("engine_api");
++const request_metrics = @import("request_metrics.zig");
+ const prefix = "tensorfold:";
+ /// Upper edges shared by the request and time-to-first-token histograms; +Inf is added when rendered.
+ pub const buckets = [_]f64{ 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0 };
+@@ -52,6 +53,7 @@ pub const Metrics = struct {
+     prompt_len: PromptHistogram = .{}, // each finished request's prompt tokens, cached ones included
+     queue: Histogram = .{}, // seconds from submission to admission, noted only under `phases`
+     phases: bool = false, // TENSORFOLD_PHASE_METRICS=1: the queue histogram renders
++    request: request_metrics.Totals = .{},
+     requests: std.ArrayList(struct { key: []const u8, status: u16, count: u64 }) = .empty,
+ 
+     pub fn deinit(m: *Metrics) void {
+@@ -84,6 +86,19 @@ pub const Metrics = struct {
+         m.queue.observe(queued);
+     }
+ 
++    pub fn engineFinished(m: *Metrics, io: std.Io, stats: *const api.Stats) void {
++        m.mutex.lockUncancelable(io);
++        defer m.mutex.unlock(io);
++        m.request.engineFinished(stats);
++    }
++
++    pub fn outputFinished(m: *Metrics, io: std.Io, output: *request_metrics.Output) void {
++        if (output.merged) return;
++        m.mutex.lockUncancelable(io);
++        defer m.mutex.unlock(io);
++        m.request.outputFinished(output);
++    }
++
+     pub fn tpotValue(_: *const Metrics, first: ?i96, last: ?i96, generated: usize) ?f64 {
+         if (generated < 2 or first == null or last == null) return null;
+         return @max(0, @as(f64, @floatFromInt(last.? - first.?)) / 1e9) / @as(f64, @floatFromInt(generated - 1));
+@@ -123,7 +138,13 @@ pub const Metrics = struct {
+     }
+ 
+     /// What the ledger says of an engine that cannot render live: parked (no engine values), or its last counts.
+-    pub const Parked = struct { parked: bool = false, running: u32 = 0, waiting: u32 = 0, generation: u64 = 0 };
++    pub const Parked = struct {
++        parked: bool = false,
++        running: u32 = 0,
++        waiting: u32 = 0,
++        generation: u64 = 0,
++        telemetry: ?api.telemetry.Snapshot = null,
++    };
+ 
+     /// The scrape body without an engine read: the request and process families, and no engine value while parked.
+     pub fn renderParked(m: *Metrics, io: std.Io, w: *std.Io.Writer, view: Parked) !void {
+@@ -152,7 +173,7 @@ pub const Metrics = struct {
+         try gauge(w, "kept_tool_calls_malformed_total", "counter", "Tool-call envelopes kept as text because their markup did not parse.", snap.kept_malformed);
+         try histogram(w, "request_latency_seconds", "Seconds from arrival to the reply leaving.", snap.latency);
+         try histogram(w, "time_to_first_token_seconds", "Seconds from arrival to the first generated token.", snap.ttft);
+-        try histogram(w, "request_decode_seconds", "Seconds a finished request spent decoding. Its sum over generation_tokens_total is the decode rate.", snap.decode);
++        try histogram(w, "request_decode_seconds", "Seconds a finished request spent decoding. Its sum divided by generation_tokens_total is seconds per output token, not tokens per second.", snap.decode);
+         try histogram(w, "request_time_per_output_token_seconds", "Seconds from the first generated token to the last, divided by the tokens less one.", snap.tpot);
+         try gauge(w, "decode_rounds_total", "counter", "Decode rounds used by finished requests.", snap.rounds);
+         try histogram(w, "request_prefill_seconds", "Seconds a finished request's prompt pass took.", snap.prefill);
+@@ -169,6 +190,14 @@ pub const Metrics = struct {
+         try histogram(w, "request_prompt_tokens", "Prompt tokens of each finished request, cached ones included, under vLLM's name.", snap.prompt_len);
+         if (snap.phases) try histogram(w, "request_queue_time_seconds", "Seconds a finished request waited before admission, under vLLM's name.", snap.queue);
+         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
++        if (view.telemetry) |t| {
++            var features = t;
++            features.features[@intFromEnum(api.telemetry.Feature.tool_emission)] = .active;
++            features.features[@intFromEnum(api.telemetry.Feature.tool_execution)] = .unsupported;
++            features.features[@intFromEnum(api.telemetry.Feature.compute_execution)] = .unsupported;
++            try api.telemetry_prom.write(w, &features);
++        }
++        try snap.request.render(w, view.telemetry == null);
+     }
+ 
+     /// The scrape body, ending in a newline.
+@@ -219,7 +248,7 @@ pub const Metrics = struct {
+         try gauge(w, "kept_tool_calls_malformed_total", "counter", "Tool-call envelopes kept as text because their markup did not parse.", snap.kept_malformed);
+         try histogram(w, "request_latency_seconds", "Seconds from arrival to the reply leaving.", snap.latency);
+         try histogram(w, "time_to_first_token_seconds", "Seconds from arrival to the first generated token.", snap.ttft);
+-        try histogram(w, "request_decode_seconds", "Seconds a finished request spent decoding. Its sum over generation_tokens_total is the decode rate.", snap.decode);
++        try histogram(w, "request_decode_seconds", "Seconds a finished request spent decoding. Its sum divided by generation_tokens_total is seconds per output token, not tokens per second.", snap.decode);
+         try histogram(w, "request_time_per_output_token_seconds", "Seconds from the first generated token to the last, divided by the tokens less one.", snap.tpot);
+         try gauge(w, "decode_rounds_total", "counter", "Decode rounds used by finished requests.", snap.rounds);
+         try histogram(w, "request_prefill_seconds", "Seconds a finished request's prompt pass took.", snap.prefill);
+@@ -248,6 +277,14 @@ pub const Metrics = struct {
+         if (snap.phases) try histogram(w, "request_queue_time_seconds", "Seconds a finished request waited before admission, under vLLM's name.", snap.queue);
+         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
+         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
++        if (status.telemetry) |t| {
++            var features = t;
++            features.features[@intFromEnum(api.telemetry.Feature.tool_emission)] = .active;
++            features.features[@intFromEnum(api.telemetry.Feature.tool_execution)] = .unsupported;
++            features.features[@intFromEnum(api.telemetry.Feature.compute_execution)] = .unsupported;
++            try api.telemetry_prom.write(w, &features);
++        }
++        try snap.request.render(w, status.telemetry == null);
+     }
+ };
+ 
+@@ -558,43 +595,3 @@ test "admission metrics name each fixed reason and the reservations held" {
+         "tensorfold:admission_rejected_total{reason=\"rate_limit\"} 7\n", "tensorfold:admission_rate_buckets 3\n",
+     }) |line| try std.testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
+ }
+-
+-test "the queue phase renders only when phase metrics are on, and adds nothing else" {
+-    const gpa = std.testing.allocator;
+-    var off: Metrics = .{ .gpa = gpa };
+-    var on: Metrics = .{ .gpa = gpa, .phases = true };
+-    for ([_]*Metrics{ &off, &on }) |m| {
+-        m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
+-        m.noteQueue(std.testing.io, 0.3);
+-    }
+-    try std.testing.expectEqual(@as(u64, 0), off.queue.n);
+-    try std.testing.expectEqual(@as(u64, 1), on.queue.counts[4]); // 0.3 s falls under the 0.5 edge
+-    const stub: RenderStub = .{};
+-    var a: std.Io.Writer.Allocating = .init(gpa);
+-    defer a.deinit();
+-    var b: std.Io.Writer.Allocating = .init(gpa);
+-    defer b.deinit();
+-    try off.render(std.testing.io, &a.writer, stub.status_value, &.{}, stub.info_value, stub.memory_value, 4096);
+-    try on.render(std.testing.io, &b.writer, stub.status_value, &.{}, stub.info_value, stub.memory_value, 4096);
+-    try std.testing.expect(std.mem.indexOf(u8, a.written(), "request_queue") == null);
+-    try std.testing.expect(std.mem.indexOf(u8, b.written(), "tensorfold:request_queue_seconds_sum 0.3\n") != null);
+-    try std.testing.expect(std.mem.indexOf(u8, b.written(), "tensorfold:request_queue_time_seconds_bucket{le=\"0.5\"} 1\n") != null);
+-    for ([_]*Metrics{ &off, &on }) |m| {
+-        var parked: std.Io.Writer.Allocating = .init(gpa);
+-        defer parked.deinit();
+-        try m.renderParked(std.testing.io, &parked.writer, .{ .parked = true });
+-        try std.testing.expectEqual(m.phases, std.mem.indexOf(u8, parked.written(), "request_queue_seconds_count 1\n") != null);
+-        try std.testing.expectEqual(m.phases, std.mem.indexOf(u8, parked.written(), "request_queue_time_seconds_count 1\n") != null);
+-    }
+-    // without the queue families and the live process gauges, the on body is the off body, byte for byte
+-    var kept: [2]std.ArrayList(u8) = .{ .empty, .empty };
+-    defer for (&kept) |*k| k.deinit(gpa);
+-    for ([_][]const u8{ a.written(), b.written() }, &kept) |body, *k| {
+-        var lines = std.mem.splitScalar(u8, body, '\n');
+-        while (lines.next()) |line| if (std.mem.indexOf(u8, line, "request_queue") == null and std.mem.indexOf(u8, line, "process_") == null) {
+-            try k.appendSlice(gpa, line);
+-            try k.append(gpa, '\n');
+-        };
+-    }
+-    try std.testing.expectEqualStrings(kept[0].items, kept[1].items);
+-}
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index ccf02db1..37a8bbf0 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -134,7 +134,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     };
+     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
+     if (is_chat) {
+-        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
++        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(srv.io, cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
+         input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
+         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 2f8f2adb..1d32740e 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -61,6 +61,7 @@ test {
+     _ = @import("http_limits_test.zig");
+     _ = @import("env_defaults_test.zig");
+     _ = @import("done_times_test.zig");
++    _ = @import("request_metrics_test.zig");
+     _ = @import("unread_test.zig");
+     _ = @import("drain_test.zig");
+     _ = @import("model_switch.zig");
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 6f7dddad..af2a61dd 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -147,6 +147,7 @@ pub fn metrics(srv: *Server, conn: *Conn, a: Allocator) void {
+ 
+ /// The whole scrape body, built under the switch's lock; false: out of memory (the caller returns).
+ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Snapshot, between: bool) bool {
++    const vision_enabled = if (between) false else if (srv.idle_manager) |m| m.readInfo(srv).vision != null else srv.info.vision != null;
+     if (between) {
+         // a switch holds no resident engine: the stand-in's zeros are no count, and the closed engine is never read
+         srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, .{ .healthy = false }, true)) catch return false;
+@@ -176,6 +177,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     }
+     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
++    api.media_telemetry.render(&out.writer, srv.io, vision_enabled) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
+diff --git a/zig/src/server/video_sidecar.zig b/zig/src/server/video_sidecar.zig
+index cf230139..57261e01 100644
+--- a/zig/src/server/video_sidecar.zig
++++ b/zig/src/server/video_sidecar.zig
+@@ -4,6 +4,7 @@
+ const std = @import("std");
+ const json = @import("json");
+ const errors = @import("errors.zig");
++const media = @import("engine_api").media_telemetry;
+ const Value = json.Value;
+ const Cx = errors.Cx;
+ 
+@@ -85,7 +86,8 @@ fn readExact(fd: std.c.fd_t, buf: []u8) !void {
+     }
+ }
+ 
+-fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8) !Value {
++fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8, guard: *media.Guard) !Value {
++    media.markRpc(guard);
+     const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+     if (fd < 0) return error.VisionConnect;
+     defer _ = std.c.close(fd);
+@@ -128,7 +130,7 @@ fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8
+ 
+ /// If `messages` contains any `video_url` / `video` / `input_video` parts and `TF_DSV41_VISION_ADDR` is set,
+ /// decode them through the sidecar and return a rewritten messages array with frame `image_url` parts.
+-pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Value {
++pub fn expand(io: std.Io, cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Value {
+     const messages = messages_opt orelse return null;
+     if (messages != .array) return null;
+     var videos: std.ArrayList(Value) = .empty;
+@@ -142,31 +144,71 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
+         }
+     }
+     if (videos.items.len == 0) return null;
+-    const raw_addr = @import("sys").environment.rawText("TF_DSV41_VISION_ADDR") orelse return cx.refuse("video input requires TF_DSV41_VISION_ADDR");
+-    const hp = parseAddr(raw_addr) orelse return cx.refuse("invalid TF_DSV41_VISION_ADDR");
+-    if (n_images >= max_images or videos.items.len > max_images - n_images) {
++    var guard = media.begin(io, .video);
++    var frames: u64 = 0;
++    var outcome: media.Outcome = .internal;
++    const result = expandChecked(cx, messages, videos.items, n_images, max_images, &guard, &frames, &outcome) catch |err| {
++        media.end(&guard, classify(err, outcome), 0, frames, 0);
++        return err;
++    };
++    media.end(&guard, .ok, 0, frames, 0);
++    return result;
++}
++
++fn classify(err: anyerror, fallback: media.Outcome) media.Outcome {
++    return switch (err) {
++        error.VisionConnect, error.VisionIo => .transport,
++        error.VisionProtocol => .protocol,
++        error.OutOfMemory => .internal,
++        else => fallback,
++    };
++}
++
++fn expandChecked(cx: *Cx, messages: Value, videos: []Value, n_images: usize, max_images: u32, guard: *media.Guard, frames_out: *u64, outcome: *media.Outcome) errors.Refused!Value {
++    const raw_addr = @import("sys").environment.rawText("TF_DSV41_VISION_ADDR") orelse {
++        outcome.* = .rejected;
++        return cx.refuse("video input requires TF_DSV41_VISION_ADDR");
++    };
++    const hp = parseAddr(raw_addr) orelse {
++        outcome.* = .internal;
++        return cx.refuse("invalid TF_DSV41_VISION_ADDR");
++    };
++    if (n_images >= max_images or videos.len > max_images - n_images) {
++        outcome.* = .limits;
+         return cx.refuse(try std.fmt.allocPrint(cx.a, "at most {d} images and video frames combined per request", .{max_images}));
+     }
+     const budget: u32 = max_images - @as(u32, @intCast(n_images));
+     const req_obj = try json.newObject(cx.a);
+-    try req_obj.put(cx.a, "videos", .{ .array = videos.items });
++    try req_obj.put(cx.a, "videos", .{ .array = videos });
+     try req_obj.put(cx.a, "max_frames", .{ .int = try std.fmt.allocPrint(cx.a, "{d}", .{budget}) });
+     const req_bytes = json.stringify(cx.a, .{ .object = req_obj }, .{ .ascii = false }) catch return error.OutOfMemory;
+ 
+-    const reply = callVideos(cx.a, hp.host, hp.port, req_bytes) catch |e| {
++    const reply = callVideos(cx.a, hp.host, hp.port, req_bytes, guard) catch |e| {
++        outcome.* = classify(e, .transport);
+         return cx.fail(.server, "video encoder sidecar error ({s})", .{@errorName(e)});
+     };
+-    if (reply != .object) return cx.fail(.server, "video encoder sidecar returned invalid JSON", .{});
++    if (reply != .object) {
++        outcome.* = .protocol;
++        return cx.fail(.server, "video encoder sidecar returned invalid JSON", .{});
++    }
+     const ok = reply.get("ok") orelse Value{ .bool = false };
+     if (ok != .bool or !ok.bool) {
++        outcome.* = .rejected;
+         const msg = if (reply.get("error")) |ev| (if (ev == .string) ev.string else "video decode failed") else "video decode failed";
+         return cx.refuse(msg);
+     }
+-    const clips = reply.get("videos") orelse return cx.fail(.server, "video encoder missing videos array", .{});
+-    if (clips != .array or clips.array.len != videos.items.len) return cx.fail(.server, "video encoder returned wrong clip count", .{});
++    const clips = reply.get("videos") orelse {
++        outcome.* = .protocol;
++        return cx.fail(.server, "video encoder missing videos array", .{});
++    };
++    if (clips != .array or clips.array.len != videos.len) {
++        outcome.* = .protocol;
++        return cx.fail(.server, "video encoder returned wrong clip count", .{});
++    }
+ 
+     var new_msgs: std.ArrayList(Value) = .empty;
+     var clip_idx: usize = 0;
++    var frames_total: u64 = 0;
+     for (messages.array) |m| {
+         if (m != .object) {
+             try new_msgs.append(cx.a, m);
+@@ -200,7 +242,11 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
+             const dur_v = clip.get("duration") orelse Value{ .float = 0 };
+             const dur = dur_v.float64() orelse 0;
+             const frames = (clip.get("frames") orelse Value{ .array = &.{} });
+-            if (frames != .array) return cx.fail(.server, "video encoder missing frames", .{});
++            if (frames != .array) {
++                outcome.* = .protocol;
++                return cx.fail(.server, "video encoder missing frames", .{});
++            }
++            frames_total +|= frames.array.len;
+ 
+             const open_txt = try json.newObject(cx.a);
+             try open_txt.put(cx.a, "type", .{ .string = "text" });
+@@ -239,5 +285,6 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
+         }
+         try new_msgs.append(cx.a, .{ .object = new_m });
+     }
++    frames_out.* = frames_total;
+     return .{ .array = new_msgs.items };
+ }
+diff --git a/zig/src/server/request_metrics.zig b/zig/src/server/request_metrics.zig
+new file mode 100644
+index 00000000..d9a56cfa
+--- /dev/null
++++ b/zig/src/server/request_metrics.zig
+@@ -0,0 +1,179 @@
++//! Fixed request-local output observations and terminal-only aggregation; no global per-token locking.
++const std = @import("std");
++const api = @import("engine_api");
++const json = @import("json");
++const spec = @import("lanes").spec_metrics;
++const Histogram = api.telemetry.Histogram;
++const prefix = "tensorfold:";
++
++pub const Output = struct {
++    interval: Histogram = .{},
++    write: Histogram = .{},
++    last_completed_ns: ?i96 = null,
++    write_failed: u64 = 0,
++    tool_emitted: u64 = 0,
++    tool_write_failed: u64 = 0,
++    merged: bool = false,
++
++    /// Completion-to-completion intervals of successful content/reasoning/tool delta writes only.
++    /// A failed write contributes its real blocking duration, but is not a delivered output chunk.
++    pub fn observe(o: *Output, started: i96, completed: i96, success: bool, tools: u64) void {
++        o.write.observeNs(elapsed(started, completed));
++        if (!success) {
++            o.write_failed += 1;
++            o.tool_write_failed += tools;
++            return;
++        }
++        o.tool_emitted += tools;
++        if (o.last_completed_ns) |last| o.interval.observeNs(elapsed(last, completed));
++        o.last_completed_ns = completed;
++    }
++};
++
++fn elapsed(started: i96, completed: i96) u64 {
++    return @intCast(@min(@as(i96, std.math.maxInt(u64)), @max(0, completed - started)));
++}
++
++/// Count actual opening external-tool headers, not argument fragments, completed calls or executions.
++pub fn openingTools(delta: json.Value) u64 {
++    const calls = delta.get("tool_calls") orelse return 0;
++    if (calls != .array) return 0;
++    var count: u64 = 0;
++    for (calls.array) |call| {
++        const id = call.strField("id") orelse continue;
++        const function = call.get("function") orelse continue;
++        if (id.len > 0 and function.strField("name") != null) count += 1;
++    }
++    return count;
++}
++
++pub const Totals = struct {
++    availability_supported: bool = false,
++    inter_token_latency: Histogram = .{},
++    stream_chunk_interval: Histogram = .{},
++    stream_write: Histogram = .{},
++    tool_emitted: u64 = 0,
++    tool_write_failed: u64 = 0,
++    speculation: ?spec.Stats = null,
++
++    /// Called only by the mailbox's first engine-finished event, regardless of HTTP outcome.
++    pub fn engineFinished(t: *Totals, stats: *const api.Stats) void {
++        if (stats.telemetry) |telemetry| {
++            t.availability_supported = true;
++            t.inter_token_latency.merge(&telemetry.inter_token_latency);
++        }
++        if (stats.speculation) |s| {
++            if (t.speculation == null) t.speculation = .{};
++            t.speculation.?.merge(&s);
++        }
++    }
++
++    /// Called at generation teardown after all final output deltas, including write errors.
++    pub fn outputFinished(t: *Totals, output: *Output) void {
++        if (output.merged) return;
++        output.merged = true;
++        t.stream_chunk_interval.merge(&output.interval);
++        t.stream_write.merge(&output.write);
++        t.tool_emitted += output.tool_emitted;
++        t.tool_write_failed += output.tool_write_failed;
++    }
++
++    pub fn render(t: *const Totals, w: *std.Io.Writer, feature_metadata: bool) !void {
++        if (t.availability_supported) try duration(w, "inter_token_latency_seconds", "Committed token availability gaps, excluding first-token wait; tokens committed together have zero internal gaps.", &t.inter_token_latency);
++        try duration(w, "stream_chunk_interval_seconds", "Completion-to-completion intervals of successful server output delta writes; not token ITL or client network latency.", &t.stream_chunk_interval);
++        try duration(w, "stream_write_seconds", "Time inside output delta sink writes, including blocking/backpressure and failed writes; excludes cancellation draining.", &t.stream_write);
++        try family(w, "tool_call_emissions_total", "counter", "Opening external-tool headers written by streaming generation, by write outcome; not completed calls or tool execution.");
++        try w.print(prefix ++ "tool_call_emissions_total{{outcome=\"emitted\"}} {d}\n" ++ prefix ++ "tool_call_emissions_total{{outcome=\"write_failed\"}} {d}\n", .{ t.tool_emitted, t.tool_write_failed });
++        if (feature_metadata) {
++            try family(w, "telemetry_feature_info", "gauge", "Producer telemetry support by bounded feature and state.");
++            for ([_][2][]const u8{ .{ "tool_emission", "active" }, .{ "tool_execution", "unsupported" }, .{ "compute_execution", "unsupported" } }) |feature| {
++                try w.print(prefix ++ "telemetry_feature_info{{rank=\"0\",feature=\"{s}\",state=\"{s}\"}} 1\n", .{ feature[0], feature[1] });
++            }
++        }
++        if (t.speculation) |s| try speculation(w, &s);
++    }
++};
++
++fn family(w: *std.Io.Writer, name: []const u8, kind: []const u8, help: []const u8) !void {
++    try w.print("# HELP {s}{s} {s}\n# TYPE {s}{s} {s}\n", .{ prefix, name, help, prefix, name, kind });
++}
++
++pub fn duration(w: *std.Io.Writer, name: []const u8, help: []const u8, h: *const Histogram) !void {
++    try family(w, name, "histogram", help);
++    for (Histogram.bounds_ns, h.buckets) |bound, count| {
++        try w.print("{s}{s}_bucket{{le=\"{d}\"}} {d}\n", .{ prefix, name, @as(f64, @floatFromInt(bound)) / 1e9, count });
++    }
++    try w.print("{s}{s}_bucket{{le=\"+Inf\"}} {d}\n{s}{s}_sum {d}\n{s}{s}_count {d}\n", .{ prefix, name, h.count, prefix, name, @as(f64, @floatFromInt(h.sum_ns)) / 1e9, prefix, name, h.count });
++}
++
++fn sourceCounter(w: *std.Io.Writer, name: []const u8, help: []const u8, s: *const spec.Stats, comptime field: []const u8) !void {
++    try family(w, name, "counter", help);
++    for (s.sources, 0..) |source, i| if (source.active) {
++        try w.print("{s}{s}{{source=\"{s}\"}} {d}\n", .{ prefix, name, @tagName(@as(spec.Source, @enumFromInt(i))), @field(source, field) });
++    };
++}
++
++fn positions(w: *std.Io.Writer, name: []const u8, help: []const u8, s: *const spec.Stats, comptime field: []const u8) !void {
++    try family(w, name, "counter", help);
++    for (s.sources, 0..) |source, index| {
++        if (!source.active or !source.positions_supported) continue;
++        for (@field(source, field)[0..source.depth_limit], 0..) |value, position| {
++            try w.print("{s}{s}{{source=\"{s}\",position=\"{d}\"}} {d}\n", .{ prefix, name, @tagName(@as(spec.Source, @enumFromInt(index))), position + 1, value });
++        }
++    }
++}
++
++fn distribution(w: *std.Io.Writer, name: []const u8, source: ?spec.Source, h: *const spec.Distribution) !void {
++    const label = if (source) |s| @tagName(s) else "";
++    var cumulative: u64 = 0;
++    for (spec.bucket_bounds, 0..) |bound, i| {
++        cumulative += h.buckets[i];
++        if (source != null) {
++            try w.print("{s}{s}_bucket{{source=\"{s}\",le=\"{d}\"}} {d}\n", .{ prefix, name, label, bound, cumulative });
++        } else try w.print("{s}{s}_bucket{{le=\"{d}\"}} {d}\n", .{ prefix, name, bound, cumulative });
++    }
++    if (source != null) {
++        try w.print("{s}{s}_bucket{{source=\"{s}\",le=\"+Inf\"}} {d}\n{s}{s}_sum{{source=\"{s}\"}} {d}\n{s}{s}_count{{source=\"{s}\"}} {d}\n", .{ prefix, name, label, h.count, prefix, name, label, h.sum, prefix, name, label, h.count });
++    } else try w.print("{s}{s}_bucket{{le=\"+Inf\"}} {d}\n{s}{s}_sum {d}\n{s}{s}_count {d}\n", .{ prefix, name, h.count, prefix, name, h.sum, prefix, name, h.count });
++}
++
++fn speculation(w: *std.Io.Writer, s: *const spec.Stats) !void {
++    try sourceCounter(w, "spec_proposed_tokens_total", "Draft tokens actually proposed, by draft source.", s, "proposed");
++    try sourceCounter(w, "spec_verified_tokens_total", "Draft tokens actually verified, by draft source.", s, "verified");
++    try sourceCounter(w, "spec_accepted_tokens_total", "Verified draft tokens committed, by draft source.", s, "accepted");
++    try positions(w, "spec_position_verified_total", "Draft tokens verified at a one-based logical proposal position, bounded by supported depth.", s, "position_verified");
++    try positions(w, "spec_position_accepted_total", "Verified draft tokens committed at a one-based logical proposal position.", s, "position_accepted");
++    try family(w, "spec_depth", "histogram", "Actual verification chain depth/window by draft source.");
++    for (s.sources, 0..) |source, i| if (source.active) {
++        try distribution(w, "spec_depth", @enumFromInt(i), &source.depth);
++    };
++    try family(w, "spec_tokens_per_round", "histogram", "Committed output tokens per completed verification round, counted once for the logical request.");
++    try distribution(w, "spec_tokens_per_round", null, &s.tokens_per_round);
++    try family(w, "spec_verify_rows", "histogram", "Physical target verification rows per completed verification round, counted once rather than per rank or layer.");
++    try distribution(w, "spec_verify_rows", null, &s.verify_rows);
++}
++
++fn summary(a: std.mem.Allocator, h: *const Histogram) !json.Value {
++    const o = try json.newObject(a);
++    try o.put(a, "count", try json.intValue(a, h.count));
++    try o.put(a, "sum_seconds", .{ .float = @as(f64, @floatFromInt(h.sum_ns)) / 1e9 });
++    try o.put(a, "mean_seconds", if (h.count > 0) .{ .float = @as(f64, @floatFromInt(h.sum_ns)) / 1e9 / @as(f64, @floatFromInt(h.count)) } else .null);
++    return .{ .object = o };
++}
++
++/// The native engine receipt uses u32 little-endian words; public token_sha256 keeps its existing encoding.
++pub fn putRuntime(a: std.mem.Allocator, runtime: *json.Object, stats: *const api.Stats, output: *const Output) !void {
++    if (stats.telemetry) |telemetry| {
++        try runtime.put(a, "inter_token_latency_seconds", try summary(a, &telemetry.inter_token_latency));
++        try runtime.put(a, "engine_committed_tokens", try json.intValue(a, telemetry.available_tokens));
++        try runtime.put(a, "engine_committed_token_sha256_le", .{ .string = try a.dupe(u8, &telemetry.token_sha256) });
++    }
++    try runtime.put(a, "stream_chunk_interval_seconds", try summary(a, &output.interval));
++    try runtime.put(a, "stream_write_seconds", try summary(a, &output.write));
++    try runtime.put(a, "stream_write_failures", try json.intValue(a, output.write_failed));
++    const tools = try json.newObject(a);
++    try tools.put(a, "emitted_headers", try json.intValue(a, output.tool_emitted));
++    try tools.put(a, "failed_headers", try json.intValue(a, output.tool_write_failed));
++    try tools.put(a, "execution", .{ .string = "unsupported" });
++    try runtime.put(a, "stream_tools", .{ .object = tools });
++}
+diff --git a/zig/src/server/request_metrics_test.zig b/zig/src/server/request_metrics_test.zig
+new file mode 100644
+index 00000000..73e07de3
+--- /dev/null
++++ b/zig/src/server/request_metrics_test.zig
+@@ -0,0 +1,75 @@
++//! Behavioral request telemetry regressions using real mailbox, generation and output boundaries.
++const std = @import("std");
++const api = @import("engine_api");
++const json = @import("json");
++const request_metrics = @import("request_metrics.zig");
++const Metrics = @import("metrics.zig").Metrics;
++const Mailbox = @import("mailbox.zig").Mailbox;
++const spec = @import("lanes").spec_metrics;
++const chat = @import("chat.zig");
++const Server = @import("server.zig").Server;
++const model_text = @import("model_text.zig");
++const Cx = @import("errors.zig").Cx;
++const gpa = std.testing.allocator;
++const ms = std.time.ns_per_ms;
++const RenderStub = struct {
++    info_value: api.Info = .{},
++    status_value: api.Status = .{ .running = 1, .waiting = 2, .generation_tokens = 3 },
++    memory_value: ?api.Memory = null,
++};
++test "the queue phase renders only when phase metrics are on, and adds nothing else" {
++    var off: Metrics = .{ .gpa = gpa };
++    var on: Metrics = .{ .gpa = gpa, .phases = true };
++    for ([_]*Metrics{ &off, &on }) |m| {
++        m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
++        m.noteQueue(std.testing.io, 0.3);
++    }
++    try std.testing.expectEqual(@as(u64, 0), off.queue.n);
++    try std.testing.expectEqual(@as(u64, 1), on.queue.counts[4]); // 0.3 s falls under the 0.5 edge
++    const stub: RenderStub = .{};
++    var a: std.Io.Writer.Allocating = .init(gpa);
++    defer a.deinit();
++    var b: std.Io.Writer.Allocating = .init(gpa);
++    defer b.deinit();
++    try off.render(std.testing.io, &a.writer, stub.status_value, &.{}, stub.info_value, stub.memory_value, 4096);
++    try on.render(std.testing.io, &b.writer, stub.status_value, &.{}, stub.info_value, stub.memory_value, 4096);
++    try std.testing.expect(std.mem.indexOf(u8, a.written(), "request_queue") == null);
++    try std.testing.expect(std.mem.indexOf(u8, b.written(), "tensorfold:request_queue_seconds_sum 0.3\n") != null);
++    try std.testing.expect(std.mem.indexOf(u8, b.written(), "tensorfold:request_queue_time_seconds_bucket{le=\"0.5\"} 1\n") != null);
++    for ([_]*Metrics{ &off, &on }) |m| {
++        var parked: std.Io.Writer.Allocating = .init(gpa);
++        defer parked.deinit();
++        try m.renderParked(std.testing.io, &parked.writer, .{ .parked = true });
++        try std.testing.expectEqual(m.phases, std.mem.indexOf(u8, parked.written(), "request_queue_seconds_count 1\n") != null);
++        try std.testing.expectEqual(m.phases, std.mem.indexOf(u8, parked.written(), "request_queue_time_seconds_count 1\n") != null);
++    }
++    // without the queue families and the live process gauges, the on body is the off body, byte for byte
++    var kept: [2]std.ArrayList(u8) = .{ .empty, .empty };
++    defer for (&kept) |*k| k.deinit(gpa);
++    for ([_][]const u8{ a.written(), b.written() }, &kept) |body, *k| {
++        var lines = std.mem.splitScalar(u8, body, '\n');
++        while (lines.next()) |line| if (std.mem.indexOf(u8, line, "request_queue") == null and std.mem.indexOf(u8, line, "process_") == null) {
++            try k.appendSlice(gpa, line);
++            try k.append(gpa, '\n');
++        };
++    }
++    try std.testing.expectEqualStrings(kept[0].items, kept[1].items);
++}
++
++test "feature metadata renders only when the caller asks for it" {
++    var totals: request_metrics.Totals = .{};
++    var without: std.Io.Writer.Allocating = .init(gpa);
++    defer without.deinit();
++    try totals.render(&without.writer, false);
++    try std.testing.expect(std.mem.indexOf(u8, without.written(), "telemetry_feature_info") == null);
++    var with: std.Io.Writer.Allocating = .init(gpa);
++    defer with.deinit();
++    try totals.render(&with.writer, true);
++    var count: usize = 0;
++    var lines = std.mem.splitScalar(u8, with.written(), '\n');
++    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "tensorfold:telemetry_feature_info{")) {
++        count += 1;
++    };
++    try std.testing.expectEqual(@as(usize, 3), count);
++    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, with.written(), "# TYPE tensorfold:telemetry_feature_info gauge"));
++}

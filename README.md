@@ -11,13 +11,31 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0074`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0079`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 74 CUDA/Zig patches (`zig/patches-upstream/0001`–`0074`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 79 CUDA/Zig patches (`zig/patches-upstream/0001`–`0079`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
 - **Total KV Cache:** **2,097,152 tokens (2.0M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `3.50 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.4 GiB` free RAM per Spark after load (including GPU vision sidecar).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
+
+The [metrics upgrade specification](METRICS-UPGRADE-PLAN.md) is implemented in the owned fork on
+`zig/patches-upstream/0001`–`0079`: native head, rank-1 follower and vision Prometheus exporters; canonical
+session/KV/spill, request/work/latency/speculation and resource metrics; `/metrics` and additive `/v1/load`
+`telemetry`; Prometheus rules/alerts; and canonical qualification tools. The listener defaults are loopback-only
+(`TF_METRICS_PORT=8101`, `VISION_METRICS_PORT=18951`) with a separate metrics-only key file. Candidate
+`tensorfold-dsv41:dsv41-mul1-tp2-5f8d35027422` was built and started live on both ranks (plus vision sidecar):
+API smoke, vision encode+telemetry, KV pool/limits, live scrape parsing/auth checks and decode/multi/prefill/needle
+benchmarks passed; sequential prompts match the preserved baseline image. The pair is running with
+`TF_DSV41_SESSION_SLOTS=1`; both ranks report `sessions`/`spill` active and `/sessions` is mounted on NVMe. One
+spill file was written and recovered at startup, confirming the SSD write/recovery path; config now stages
+`TF_DSV41_SESSION_RAM_MIB=25` for the next restart. Open blockers: concurrent outputs differ run-to-run on both
+baseline and candidate (pre-existing GPU/batching nondeterminism); head `/metrics` is unauthenticated on
+`0.0.0.0:8100` while `API_KEY=0`; earlyoom was disabled after killing the stack at its old threshold; and rank-1
+`CUBLAS_STATUS_INTERNAL_ERROR (14)` caused a fail-fast restart. See
+[`tools/PORT-VALIDATION.md`](tools/PORT-VALIDATION.md); live receipts are under
+`~/.local/state/dsv41-tensorfold/qualification-20261215-candidate/`. The detailed implementation and rollout log is
+in [`REPORT.md`](REPORT.md).
 
 ---
 
@@ -76,7 +94,7 @@ git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.gi
 cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh
 # Edit scripts/local.sh: set WORKER, FABRIC_PEER, MODEL_DIR, WORKER_MODEL_DIR
-./scripts/prepare.sh   # builds Docker image (0001-0074), syncs weights, packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0079), syncs weights, packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 ```
 
@@ -112,6 +130,21 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
 | `FLOOR_GIB`, `FLOOR_HARD_GIB`, `SERVE_DIP_GIB`, `MEMGUARD_GIB` | `3.5` / `2.0` / `2.0` / `2.0` | Memory admission floors, serve-dip reserve (`4.0 GiB` post-boot required), and `memguard` watchdog |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
+| `TF_METRICS_HOST`, `TF_METRICS_PORT` | `127.0.0.1`, `8101` | Rank-1 follower metrics listener inside the worker container; `0` disables it |
+| `VISION_METRICS_HOST`, `VISION_METRICS_PORT` | `127.0.0.1`, `18951` | Vision sidecar metrics listener; `0` disables it |
+| `METRICS_KEY_FILE`, `TF_METRICS_KEY_FILE`, `VISION_METRICS_KEY_FILE` | `~/.local/state/dsv41-tensorfold/metrics-key` | Generated mode-600 metrics-only bearer key; separate from API and TP keys (never printed) |
+| `TENSORFOLD_PHASE_METRICS` | `1` | Enables queue-phase histogram families in head metrics |
+
+---
+
+## Telemetry and Qualification
+
+- Head: `GET /metrics` (also `/v1/metrics`), plus additive `telemetry` Snapshot in `/v1/load` and `/v1/memory`.
+- Worker: `TF_METRICS_HOST:TF_METRICS_PORT/metrics` (loopback by default; tunnel with `ssh -L 8101:127.0.0.1:8101 <worker>`).
+- Vision: `VISION_METRICS_HOST:VISION_METRICS_PORT/metrics` (loopback by default; tunnel `18951`).
+- Non-loopback listeners refuse to start without a metrics-only key file; keys are mounted read-only at runtime, never baked into the image or logged.
+- Prometheus scrape/rules/alerts and optional host collectors live in [`observability/`](observability/).
+- CPU qualification: `python3 -I tools/selftest.py --keep` and the unit tests listed in [`tools/PORT-VALIDATION.md`](tools/PORT-VALIDATION.md). Missing required producers are FAILs, not fabricated zeros or retired `/health prompt_cache` aliases.
 
 ---
 
@@ -125,9 +158,10 @@ scripts/prepare.sh           Docker build, weight sync, Engram packing, sm_121 A
 scripts/generate_assets.sh   engram-token-map.bin, rope.bin, and Triton AOT cubin builder
 scripts/memguard.sh          OOM memory watchdog on both Sparks
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/        patches 0001-0074 applied onto ashhart/TensorFold @ 83b5b7f1
-tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
-tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py
+zig/patches-upstream/        patches 0001-0079 applied onto ashhart/TensorFold @ 83b5b7f1
+observability/               Prometheus scrape config, recording/alert rules, optional collectors
+tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar + metrics
+tools/                       canonical checklib/exact/spill/KV selftest, bench.py, smoke.py, needle.py
 ```
 
 ---

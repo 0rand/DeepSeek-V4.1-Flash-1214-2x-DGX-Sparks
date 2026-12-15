@@ -33,6 +33,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from vision_metrics import Listener, Metrics
 
 import torch
 from PIL import Image
@@ -52,6 +53,9 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--metrics-host", default="127.0.0.1")
+p.add_argument("--metrics-port", type=int, default=18951)
+p.add_argument("--metrics-key-file")
 a = p.parse_args()
 
 _inf_dir = os.path.join(a.model, "inference")
@@ -91,6 +95,12 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+_metrics = Metrics()
+
+
+def sample_memory():
+    if torch.cuda.is_initialized():
+        _metrics.memory(torch.cuda.memory_allocated(), torch.cuda.max_memory_allocated(), _model is not None)
 
 
 def log(*x):
@@ -122,11 +132,25 @@ def load():
     delim = {k: sd[k].to("cuda", torch.bfloat16) for k in ("image_start", "image_newline", "image_end")}
     _model = (vit, aligner, delim)
     log(f"loaded {len(sd)} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
+    sample_memory()
     return _model
 
 
 class MediaError(ValueError):
     """A request's image or video cannot be taken; the message is ours and goes to the client as it is."""
+    outcome = "bad_media"
+
+
+class LimitError(MediaError):
+    outcome = "limits"
+
+
+class DecodeError(MediaError):
+    outcome = "decode"
+
+
+class DecodeTimeout(MediaError):
+    outcome = "timeout"
 
 
 def _public(host, kind="image"):
@@ -160,7 +184,7 @@ def fetch(record, max_bytes=None, kind="image"):
         with build_opener(Redir).open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=20) as r:
             b = r.read(limit + 1)
         if len(b) > limit:
-            raise MediaError("%s larger than %d bytes" % (kind, limit))
+            raise LimitError("%s larger than %d bytes" % (kind, limit))
         return b
     if isinstance(url, str) and url and not url.startswith("data:"):
         raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
@@ -169,7 +193,7 @@ def fetch(record, max_bytes=None, kind="image"):
         return fetch({"url": src["url"]}, limit, kind)
     raw = ip.load_image_bytes(record)
     if len(raw) > limit:
-        raise MediaError("%s larger than %d bytes" % (kind, limit))
+        raise LimitError("%s larger than %d bytes" % (kind, limit))
     return raw
 
 
@@ -212,13 +236,16 @@ def decode_videos(req):
             with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
                 clip = Path(tmp) / "clip"
                 clip.write_bytes(raw)
+                started = time.monotonic()
                 try:
                     result = subprocess.run(
                         [sys.executable, str(Path(__file__).with_name("video_frames.py")), str(clip), "--max-frames", str(count)],
                         capture_output=True, timeout=a.video_timeout_s, check=False,
                     )
                 except subprocess.TimeoutExpired as e:
-                    raise MediaError("video decoding timed out") from e
+                    raise DecodeTimeout("video decoding timed out") from e
+                finally:
+                    _metrics.observe("video_decode_seconds", time.monotonic() - started)
             # The decoder answers in plain words (video_frames.VideoError). Whatever else comes out of the
             # subprocess (a crash, no JSON, a library's error text on stderr) is logged here and the
             # client is told the clip is not a readable video.
@@ -233,10 +260,11 @@ def decode_videos(req):
                 if not isinstance(said, str) or not said or result.returncode not in (0, 1):
                     log("video decoder failed: exit %s, %d B of output" % (result.returncode, len(result.stdout)))
                     said = "not a readable video"
-                raise MediaError(said)
+                raise DecodeError(said)
             if not isinstance(decoded.get("duration"), (int, float)) or not isinstance(decoded.get("frames"), list):
-                raise MediaError("not a readable video")
+                raise DecodeError("not a readable video")
             results.append({"duration": decoded["duration"], "frames": decoded["frames"]})
+            _metrics.frames(len(decoded["frames"]))
             log(f"video {len(raw)} B, {decoded['duration']:.3f} s -> {len(decoded['frames'])} timestamped frames")
     return results
 
@@ -276,6 +304,7 @@ def _encode(patches, types, grid, vit, aligner, delim):
 
 class TooManyRows(ValueError):
     """The images of one request take more rows than the cap (the reply's code: too_many_rows)."""
+    outcome = "limits"
 
 
 def row_limit(req):
@@ -290,30 +319,35 @@ def row_limit(req):
 def handle(req):
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
-        raise ValueError("between 1 and %d images per request" % a.max_images)
+        raise LimitError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
     with _lock:
         try:
             for k, r in enumerate(recs, 1):
-                t0 = time.time()
-                raw = fetch(r)
-                patches, types, grid = measure(raw)
-                total += types.numel()
-                if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                      % (limit, k, len(recs), total))
-                span, g = encode(patches, types, grid)
-                assert span.shape[0] == types.numel(), (span.shape, types.numel())
-                torch.cuda.synchronize()
-                ms = 1e3 * (time.time() - t0)
-                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-                rows = span.shape[0]
-                del patches, types, span
-                h = hashlib.sha256(raw).digest()
-                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                            "bytes": len(raw)})
-                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+                t0 = time.monotonic()
+                try:
+                    raw = fetch(r)
+                    patches, types, grid = measure(raw)
+                    total += types.numel()
+                    if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
+                        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                          % (limit, k, len(recs), total))
+                    span, g = encode(patches, types, grid)
+                    assert span.shape[0] == types.numel(), (span.shape, types.numel())
+                    torch.cuda.synchronize()
+                    ms = 1e3 * (time.monotonic() - t0)
+                    blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                    rows = span.shape[0]
+                    del patches, types, span
+                    h = hashlib.sha256(raw).digest()
+                    out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                                "bytes": len(raw)})
+                    _metrics.image(int(rows))
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+                finally:
+                    _metrics.observe("vision_encode_seconds", time.monotonic() - t0)
+                    sample_memory()
         finally:
             gc.collect()
             torch.cuda.empty_cache()
@@ -341,9 +375,14 @@ class H(socketserver.BaseRequestHandler):
                 return
             if n > (256 << 20):
                 return
+            kind, outcome = "image", "internal"
+            _metrics.begin()
             try:
                 req = json.loads(recv_exact(s, n))
+                if not isinstance(req, dict):
+                    raise MediaError("request must be an object")
                 if "videos" in req:
+                    kind = "video"
                     try:
                         hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
                     except MediaError:
@@ -354,11 +393,17 @@ class H(socketserver.BaseRequestHandler):
                 else:
                     imgs, data = handle(req)
                     hdr = {"ok": True, "images": imgs}
+                outcome = "ok"
             except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
                 log("error:", repr(e))
                 hdr, data = {"ok": False, "error": str(e)[:500]}, b""
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
+                outcome = getattr(e, "outcome", "bad_media" if isinstance(e, ValueError) else "internal")
+                if isinstance(e, TimeoutError):
+                    outcome = "timeout"
+            finally:
+                _metrics.finish(kind, outcome)
             _last = time.time()
             j = json.dumps(hdr).encode()
             s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
@@ -377,13 +422,19 @@ def unloader():
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
                 torch.cuda.empty_cache()
+                sample_memory()
                 log("idle: weights unloaded")
 
 
 if __name__ == "__main__":
-    if os.environ.get("VISION_PRELOAD", "0") == "1":
-        load()
-    threading.Thread(target=unloader, daemon=True).start()
-    srv = S((a.host, a.port), H)
-    log(f"listening on {a.host}:{a.port}")
-    srv.serve_forever()
+    listener = Listener(_metrics, a.metrics_host, a.metrics_port, a.metrics_key_file).start() if a.metrics_port else None
+    try:
+        if os.environ.get("VISION_PRELOAD", "0") == "1":
+            load()
+        threading.Thread(target=unloader, daemon=True).start()
+        with S((a.host, a.port), H) as srv:
+            log(f"listening on {a.host}:{a.port}")
+            srv.serve_forever()
+    finally:
+        if listener is not None:
+            listener.close()

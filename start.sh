@@ -26,6 +26,13 @@ done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "REASONING_EFFORT must be low, medium, high or xhigh"
+metrics_settings_validate
+if [[ "$VISION" == 1 ]]; then
+  [[ "$VISION_METRICS_PORT" == 0 || "$VISION_METRICS_PORT" != "$VISION_PORT" ]] ||
+    die "vision metrics HTTP and binary RPC must use different ports"
+  [[ "$VISION_METRICS_PORT" == 0 || "$VISION_METRICS_PORT" != "$PORT" ]] ||
+    die "vision metrics and head API must use different ports"
+fi
 nccl_extra_collect
 check_workers
 need_workers
@@ -38,6 +45,7 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
+if [[ -n "${SERVE_EXTRA:-}" ]]; then read -r -a _serve_extra <<<"$SERVE_EXTRA"; SERVE+=("${_serve_extra[@]}"); fi
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 [[ -t 1 ]] || { B=; M=; G=; D=; R=; }
@@ -56,6 +64,17 @@ mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
+METRICS_KEYS=()
+[[ "$TF_METRICS_PORT" == 0 ]] || METRICS_KEYS+=("$TF_METRICS_KEY_FILE")
+[[ "$VISION" != 1 || "$VISION_METRICS_PORT" == 0 ]] || METRICS_KEYS+=("$VISION_METRICS_KEY_FILE")
+if (( DRY )); then
+  for key in "${METRICS_KEYS[@]}"; do
+    [[ ! -e "$key" ]] || metrics_key_validate "$key"
+    log "DRY_RUN: would provision mode-600 metrics-only key file $key (contents never printed)"
+  done
+else
+  metrics_keys_ensure "${METRICS_KEYS[@]}"
+fi
 
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 URL="http://$API_HOST:$PORT"
@@ -110,6 +129,19 @@ if (( ! DRY )); then
   worker 1 "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+  fi
+  if [[ "$TF_METRICS_PORT" != 0 ]]; then
+    listeners=$(worker 1 "ss -H -ltn 'sport = :$TF_METRICS_PORT'") ||
+      die "cannot check worker metrics port on $(worker_host 1)"
+    [[ -z "$listeners" ]] || die "worker metrics port $TF_METRICS_PORT is already in use"
+  fi
+  if [[ "$VISION" == 1 ]]; then
+    docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+    for listen_port in "$VISION_PORT" "$VISION_METRICS_PORT"; do
+      [[ "$listen_port" != 0 ]] || continue
+      listeners=$(ss -H -ltn "sport = :$listen_port") || die "cannot check vision port $listen_port"
+      [[ -z "$listeners" ]] || die "vision port $listen_port is already in use"
+    done
   fi
   if (( MIN_AVAIL_GIB > 0 )); then
     await_memory || true
@@ -202,25 +234,82 @@ if (( ! DRY )); then
 fi
 ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
 
+# The worker receives only a private disposable copy; no credential occurs in argv or printed commands.
+WORKER_METRICS_ENV=("TF_METRICS_HOST=$TF_METRICS_HOST" "TF_METRICS_PORT=$TF_METRICS_PORT")
+WORKER_METRICS_MOUNT=""
+if [[ "$TF_METRICS_PORT" != 0 ]]; then
+  WORKER_METRICS_ENV+=("TF_METRICS_KEY_FILE=$METRICS_KEY_IN_CONTAINER")
+  WORKER_METRICS_MOUNT="-v $WORKER_METRICS_KEY_COPY:$METRICS_KEY_IN_CONTAINER:ro"
+fi
+VISION_METRICS_ARGS=(--metrics-host "$VISION_METRICS_HOST" --metrics-port "$VISION_METRICS_PORT")
+VISION_METRICS_MOUNT=()
+VISION_METRICS_WORKER_MOUNT=""
+if [[ "$VISION_METRICS_PORT" != 0 ]]; then
+  VISION_METRICS_ARGS+=(--metrics-key-file "$METRICS_KEY_IN_CONTAINER")
+  VISION_METRICS_MOUNT=(-v "$VISION_METRICS_KEY_FILE:$METRICS_KEY_IN_CONTAINER:ro")
+  VISION_METRICS_WORKER_MOUNT="-v $WORKER_METRICS_KEY_COPY:$METRICS_KEY_IN_CONTAINER:ro"
+fi
+NEED_WORKER_METRICS_KEY=0
+[[ "$TF_METRICS_PORT" == 0 ]] || NEED_WORKER_METRICS_KEY=1
+[[ "$VISION" != 1 || "$VISION_ON_WORKER" != 1 || "$VISION_METRICS_PORT" == 0 ]] || NEED_WORKER_METRICS_KEY=1
+WORKER_METRICS_SOURCE_KEY="$TF_METRICS_KEY_FILE"
+[[ "$TF_METRICS_PORT" != 0 ]] || WORKER_METRICS_SOURCE_KEY="$VISION_METRICS_KEY_FILE"
+
+STARTUP_COMPLETE=0
+WORKER_LAUNCHED=0
+HEAD_LAUNCHED=0
+VISION_LAUNCHED=0
+METRICS_COPIED=0
+startup_cleanup() {
+  local code=$?
+  [[ -z "${LOGS_PID:-}" ]] || kill "$LOGS_PID" 2>/dev/null || true
+  if (( ! DRY && ! STARTUP_COMPLETE )); then
+    (( ! HEAD_LAUNCHED )) || docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    (( ! WORKER_LAUNCHED )) || worker 1 "docker rm -f '$CONTAINER_NAME'" >/dev/null 2>&1 || true
+    (( ! VISION_LAUNCHED )) || {
+      docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+      worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
+    }
+    (( ! METRICS_COPIED )) || worker 1 "rm -f $WORKER_METRICS_KEY_COPY $WORKER_METRICS_KEY_COPY.new; rmdir $WORKER_METRICS_KEY_DIR" >/dev/null 2>&1 || true
+    memguard_stop || true
+  fi
+  return "$code"
+}
+trap startup_cleanup EXIT
+if (( NEED_WORKER_METRICS_KEY )); then
+  if (( DRY )); then
+    log "DRY_RUN: would privately copy $WORKER_METRICS_SOURCE_KEY to rank 1 (mode 600)"
+  else
+    METRICS_COPIED=1
+    worker 1 "umask 077; mkdir -p $WORKER_METRICS_KEY_DIR && chmod 700 $WORKER_METRICS_KEY_DIR &&
+      cat > $WORKER_METRICS_KEY_COPY.new && chmod 600 $WORKER_METRICS_KEY_COPY.new &&
+      mv -f $WORKER_METRICS_KEY_COPY.new $WORKER_METRICS_KEY_COPY" < "$WORKER_METRICS_SOURCE_KEY" ||
+      die "could not install private worker metrics credential"
+  fi
+fi
+
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
 if [[ "${VISION:-1}" == 1 ]]; then
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, metrics $VISION_METRICS_HOST:$VISION_METRICS_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; mkdir -p \$HOME/.cache/dsv41-tensorfold/vision"
       tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision -xf -"
-      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
+      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, metrics $VISION_METRICS_HOST:$VISION_METRICS_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
+      VISION_LAUNCHED=1
       worker 1 "docker run -d --name '$VISION_CONTAINER' --init --gpus all --network host --memory=6g \
         -e VISION_PRELOAD=1 \
         -v '$WORKER_MODEL_DIR:/model:ro' \
         -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\" \
+        $VISION_METRICS_WORKER_MOUNT \
         --entrypoint python3 \
         '$IMAGE' /vision/vision_encoder.py \
           --model /model --host '$VISION_BIND' --port '$VISION_PORT' \
-          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' >/dev/null" \
+          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
+          ${VISION_METRICS_ARGS[*]} >/dev/null" \
         || die "could not start vision sidecar on $(worker_host 1)"
       for _ in $(seq 1 60); do
         worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
@@ -230,20 +319,24 @@ if [[ "${VISION:-1}" == 1 ]]; then
         || die "vision sidecar failed to listen on $(worker_host 1) $VISION_BIND:$VISION_PORT (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
     fi
   else
+    vision=(docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g
+            -e VISION_PRELOAD=1
+            -v "$MODEL_DIR:/model:ro"
+            -v "$PWD/tools/vision:/vision:ro"
+            "${VISION_METRICS_MOUNT[@]}"
+            --entrypoint python3
+            "$IMAGE" /vision/vision_encoder.py
+            --model /model --host "$VISION_BIND" --port "$VISION_PORT"
+            --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS"
+            "${VISION_METRICS_ARGS[@]}")
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
+      printf '[dry-run] vision sidecar here (%s:%s; metrics %s:%s):\n  %s\n' "$VISION_BIND" "$VISION_PORT" "$VISION_METRICS_HOST" "$VISION_METRICS_PORT" "$(printf '%q ' "${vision[@]}")"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" 2>/dev/null || true
-      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
-      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
-        -e VISION_PRELOAD=1 \
-        -v "$MODEL_DIR:/model:ro" \
-        -v "$PWD/tools/vision:/vision:ro" \
-        --entrypoint python3 \
-        "$IMAGE" /vision/vision_encoder.py \
-          --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
-          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
+      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT; metrics $VISION_METRICS_HOST:$VISION_METRICS_PORT"
+      VISION_LAUNCHED=1
+      "${vision[@]}" >/dev/null
       for _ in $(seq 1 60); do
         ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
         sleep 1
@@ -260,10 +353,11 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
     -v $WORKER_ENGRAM_DIR:/engram:ro \
     -v $WORKER_ASSETS_DIR:/assets:ro \
     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
+    $WORKER_METRICS_MOUNT \
     -v $WORKER_PREPARED_DIR:/prepared \
     -v $WORKER_SESSIONS_DIR:/sessions \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
-    $(envs "${ENGINE_ENV[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
+    $(envs "${ENGINE_ENV[@]}" "${WORKER_METRICS_ENV[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
     $IMAGE $cmd1"
 
@@ -271,6 +365,7 @@ if (( DRY )); then
   printf '[dry-run] rank 1 on %s:\n  %s\n' "$(worker_host 1)" "$remote"
 else
   log "Rank 1 on $(worker_host 1): $cmd1"
+  WORKER_LAUNCHED=1
   worker 1 "$remote" >/dev/null || die "could not start rank 1 on $(worker_host 1)"
 fi
 
@@ -292,6 +387,7 @@ if (( DRY )); then
   exit 0
 fi
 log "Rank 0 here: ${SERVE[*]}"
+HEAD_LAUNCHED=1
 "${here[@]}" >/dev/null
 [[ "${FOREGROUND:-0}" != 1 ]] || foreground
 
@@ -299,7 +395,6 @@ log "Rank 0 here: ${SERVE[*]}"
 step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"
 docker logs -f "$CONTAINER_NAME" 2>&1 | sed -u "s/^/  ${D}│${R} /" &
 LOGS_PID=$!
-trap 'kill $LOGS_PID 2>/dev/null || true' EXIT
 fail() {
   kill $LOGS_PID 2>/dev/null || true
   printf '%s── rank 1 (%s): last log lines ──%s\n' "$D" "$(worker_host 1)" "$R"
@@ -323,7 +418,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
            python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
-  fail "the smoke test request failed; the ranks are still running"
+  fail "the smoke test request failed; cleaning up the newly launched pair"
 fi
 
 if awk -v g="$MEMGUARD_GIB" 'BEGIN {exit !(g > 0)}'; then
@@ -345,3 +440,5 @@ cat <<EOF
     Stop     ./stop.sh
 
 EOF
+write_prepared_marker || die "could not record prepared identity"
+STARTUP_COMPLETE=1

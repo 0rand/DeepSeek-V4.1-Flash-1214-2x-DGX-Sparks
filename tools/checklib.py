@@ -1,27 +1,17 @@
-"""What the port's end-to-end checks share (spill_check.py, kv_shard_check_e2e.py, prefix_fanout.py): a server client
-that returns strong token hashes, streaming with cancellation and inter-token gaps, the engine's counters from /health
-and /metrics as one flat dict, deterministic prose, file operations on a rank's spill directory (here, over a shell
-prefix such as `ssh gx10-b`, optionally under sudo), and a receipt of per-check PASS / FAIL / SKIP results.
+"""Shared qualification client for native telemetry, exact replies and isolated session-file faults.
 
-Stdlib only. API key (start.sh's API_KEY=1): the API_KEY environment variable, else the file named by a tool's
---api-key-file flag (add_api_key_arg / use_api_key_args). Nothing else is read: no default path, no API_KEY_FILE variable,
-no home folder. The key goes into the Authorization header only; receipts and printed lines are scrubbed of it
-(redact). Proxies are never used.
-Counter names are cache-tier's (docs/port/cache-tier.md, Telemetry): /health `prompt_cache{...}` with `spill` an ARRAY
-of per-rank objects `{rank, <TierCounts>}`, /metrics `tensorfold:prompt_cache_*` and `tensorfold:spill_<name>{rank="N"}`.
-Flat keys are `prompt_cache.<name>`; for the tier, `spill.<name>.rank<N>` per rank and `spill.<name>` over the ranks
-(the sum; the minimum for disk_free_bytes and cap_bytes, where the tightest rank binds); plus the top-level
-`chats_continued`, `chats_continued_prefill_tokens`; and KV sharding's as
-shard-lanes merged them (server/status_routes.zig putKvParts, metrics.zig kvPartFamilies): /health `kv_shard{<every
-lanes.kv_parts.Stats counter>, per_part: [{part, free, live_rows, kept_rows, twin_rows, hold_rows, live}, ...]}`,
-/metrics `tensorfold:kv_shard_<counter>` and `tensorfold:kv_shard_part_<row>{part="N"}`; flat keys `kv_shard.<name>`
-and `kv_shard.part<N>.<row>` (KV_FIELDS, KV_PART_FIELDS; kv_parts() and kv_pool() read them back).
+Health is readiness only. Canonical Prometheus samples retain every label; independent
+rank endpoints are authenticated separately and checked against rank_info before merging.
+No retired health/cache object is reconstructed. Missing required samples raise
+TelemetryError, including disabled/unsupported groups requested by a qualification.
 """
 import hashlib
 import http.client
 import json
 import os
 import random
+import math
+import re
 import socket
 import subprocess
 import sys
@@ -55,46 +45,96 @@ def default_url() -> str:
     return os.environ.get("API_URL", "http://127.0.0.1:" + os.environ.get("PORT", "8888"))
 
 
-_api_key_file = None    # set only by use_api_key_args (a tool's --api-key-file): never a default path
+_api_key_file = None
+_metrics_key_file = None
+_rank_urls = {}
+_rank_key_files = {}
 
 
 def add_api_key_arg(ap):
-    """The one way a tool names a key file: --api-key-file PATH (the server's API_KEY_FILE, e.g. $STATE_DIR/api-key)."""
-    ap.add_argument("--api-key-file", metavar="PATH", default=None,
-                    help="read the server's API key from this file (first non-comment line); default: the API_KEY "
-                         "environment variable, else no key")
+    """Common head API and independent-rank telemetry flags, also accepted after subcommands."""
+    def add(parser, child=False):
+        default = {"default": __import__("argparse").SUPPRESS} if child else {}
+        parser.add_argument("--api-key-file", metavar="PATH", **default,
+                            help="head API key file; API_KEY takes precedence (0/1 are switches)")
+        parser.add_argument("--metrics-key-file", metavar="PATH", **default,
+                            help="metrics-only key fallback for explicitly mapped rank endpoints")
+        parser.add_argument("--worker-metrics-url", metavar="URL", **default,
+                            help="independent rank-1 metrics endpoint (base URL or /metrics)")
+        parser.add_argument("--worker-metrics-key-file", metavar="PATH", **default,
+                            help="rank-1 key override; otherwise --metrics-key-file")
+        parser.add_argument("--rank-url", action="append", metavar="RANK=URL", **default,
+                            help="explicit independent endpoint and expected rank identity; repeatable")
+        parser.add_argument("--rank-metrics-key-file", action="append", metavar="RANK=PATH", **default,
+                            help="per-rank metrics-only key override; repeatable")
+    add(ap)
+    for action in ap._actions:
+        for parser in getattr(action, "choices", {}).values() if isinstance(getattr(action, "choices", None), dict) else ():
+            add(parser, True)
     return ap
 
 
+def _rank_mapping(items, flag):
+    result = {}
+    for item in items or []:
+        rank, sep, value = item.partition("=")
+        if not sep or not rank.isascii() or not rank.isdigit() or not value:
+            raise SystemExit(f"{flag}: expected RANK=VALUE")
+        r = int(rank)
+        if r in result:
+            raise SystemExit(f"{flag}: rank {r} mapped more than once")
+        result[r] = value
+    return result
+
+
 def use_api_key_args(a):
-    """Take a parsed --api-key-file (None leaves only API_KEY)."""
-    global _api_key_file
+    global _api_key_file, _metrics_key_file, _rank_urls, _rank_key_files
     _api_key_file = getattr(a, "api_key_file", None)
+    _metrics_key_file = getattr(a, "metrics_key_file", None)
+    _rank_urls = _rank_mapping(getattr(a, "rank_url", None), "--rank-url")
+    _rank_key_files = _rank_mapping(getattr(a, "rank_metrics_key_file", None), "--rank-metrics-key-file")
+    worker = getattr(a, "worker_metrics_url", None)
+    if worker:
+        if 1 in _rank_urls:
+            raise SystemExit("rank 1: use --worker-metrics-url or --rank-url, not both")
+        _rank_urls[1] = worker
+    worker_key = getattr(a, "worker_metrics_key_file", None)
+    if worker_key:
+        if 1 in _rank_key_files:
+            raise SystemExit("rank 1: metrics key specified twice")
+        _rank_key_files[1] = worker_key
+    if set(_rank_key_files) - set(_rank_urls):
+        raise SystemExit("a per-rank metrics key requires an explicit rank endpoint")
     return a
 
 
-def api_key() -> str:
-    """API_KEY from the environment (its 0/1 switch values are not keys), else the --api-key-file file, else none."""
-    key = os.environ.get("API_KEY", "").strip()
-    if key and key not in ("0", "1"):
-        return key
-    if not _api_key_file:
+def file_key(path, flag):
+    if not path:
         return ""
     try:
-        with open(_api_key_file) as f:
-            line = next((x.strip() for x in f if x.strip() and not x.startswith("#")), "")
+        with open(path) as f:
+            line = next((x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")), "")
     except OSError as e:
-        raise SystemExit(f"--api-key-file {_api_key_file}: cannot read it ({e.strerror})")
+        raise SystemExit(f"{flag}: cannot read it ({e.strerror})")
+    if not line:
+        raise SystemExit(f"{flag}: key file is empty")
     return line.split(":", 1)[1].strip() if ":" in line else line
 
 
+def api_key() -> str:
+    key = os.environ.get("API_KEY", "").strip()
+    return key if key and key not in ("0", "1") else file_key(_api_key_file, "--api-key-file")
+
+
 def redact(v):
-    """v (a string, or lists / dicts of them) with the API key, when there is one, replaced by <api-key>."""
-    k = api_key()
-    if not k:
-        return v
+    keys = [(api_key(), "<api-key>")]
+    keys += [(file_key(p, "--metrics-key-file"), "<metrics-key>")
+             for p in set(_rank_key_files.values()) | {_metrics_key_file} if p]
     if isinstance(v, str):
-        return v.replace(k, "<api-key>")
+        for key, replacement in keys:
+            if key:
+                v = v.replace(key, replacement)
+        return v
     if isinstance(v, list):
         return [redact(x) for x in v]
     if isinstance(v, dict):
@@ -102,11 +142,11 @@ def redact(v):
     return v
 
 
-def headers() -> dict:
+def headers(key=None) -> dict:
     h = {"Content-Type": "application/json"}
-    k = api_key()
-    if k:
-        h["Authorization"] = "Bearer " + k
+    key = api_key() if key is None else key
+    if key:
+        h["Authorization"] = "Bearer " + key
     return h
 
 
@@ -132,167 +172,198 @@ def words_for(tokens: int) -> int:
     return max(1, int(tokens / TOKENS_PER_WORD))
 
 
-# core/prompt_cache.zig TierCounts, in its order (the per-rank disk-tier counters).
-SPILL_FIELDS = ("points blocks stored_bytes cap_bytes disk_free_bytes staging_bytes staging_peak writes_pending "
-                "writes_queued writes_committed writes_cancelled writes_cancelled_guard writes_cancelled_staging "
-                "writes_cancelled_shutdown writes_failed forced_staging no_space dedup_blocks dedup_bytes written_bytes "
-                "presence_refused compatible_misses crc_errors size_errors reads read_bytes read_failed evicted_turns "
-                "evicted_forks evicted_conversations evicted_shared quota_trims recovered_points "
-                "dropped_temporaries pictures_kept pictures_refused").split()
-SPILL_GAUGES = ("points", "blocks", "stored_bytes", "cap_bytes", "disk_free_bytes", "staging_bytes", "staging_peak",
-                "writes_pending")
-SPILL_MIN = ("disk_free_bytes", "cap_bytes")       # aggregated as the minimum over the ranks, not the sum
-SPILL_MAX = ("staging_peak",)                      # each rank's own peak against its own cap: the maximum, not the sum
+SESSION_FIELDS = ("session_ram_entries session_bounded_bytes session_kv_bytes session_evictions_total "
+                  "session_drops_total session_covered_drops_total").split()
+SPILL_FIELDS = ("budget_bytes charged_bytes stored_bytes entries written_total written_bytes_total loaded_total "
+                "loaded_tokens_total loaded_bytes_total restores_active writes_pending write_failed_total "
+                "crc_failed_total load_failed_total load_unfit_total disk_free_bytes").split()
+POOL_FIELDS = ("capacity", "available", "reclaimable", "promised")
+FEATURES = ("sessions", "spill", "logical_pool", "resource", "graph", "engram", "transport", "vision",
+            "startup", "memory_floor", "tool_emission", "tool_execution", "compute_execution")
+_SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+[-+]?\d+)?$")
+_LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:[^"\\]|\\[\\n"])*)"\s*(?:,|$)')
 
 
-# lanes/kv_parts.zig Stats, in its order (rank 0's KV-ownership counters; parts and part_rows are gauges), and Part
-# (every part's rows, gauges).
-KV_FIELDS = ("parts part_rows carries carry_rescued carry_pressure carry_others carry_paused moves moved_tokens "
-             "moved_bytes transfers_failed staged staled twins_made twins_revoked refused_pinned refused_twin "
-             "refused_loading refused_partial refused_no_target refused_small no_part plans checks prompt_fetches "
-             "prompt_rows prompt_picks prompt_bytes prompt_syncs fetch_rounds owner_rounds copies copy_bytes").split()
-KV_GAUGES = ("parts", "part_rows")
-KV_PART_FIELDS = ("free", "live_rows", "kept_rows", "twin_rows", "hold_rows", "live")
+class TelemetryError(RuntimeError):
+    """A missing, ambiguous, malformed or incorrectly scoped telemetry observation."""
 
 
-def kv_parts(c: dict) -> list:
-    """[{row: value} per part, part 0 first] from flat counters (kv_shard.part<N>.<row>); [] when none reported."""
-    out = {}
-    for k, v in c.items():
-        if k.startswith("kv_shard.part") and k.count(".") == 2:
-            p, _, row = k[len("kv_shard.part"):].partition(".")
-            if p.isdigit() and row in KV_PART_FIELDS:
-                out.setdefault(int(p), {})[row] = v
-    return [out[p] for p in sorted(out)]
+def metric_key(name, labels=None):
+    name = name.removeprefix("tensorfold:")
+    if not labels:
+        return name
+    def escaped(value):
+        return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return name + "{" + ",".join(f'{k}="{escaped(v)}"' for k, v in sorted(labels.items())) + "}"
 
 
-def kv_pool(c: dict):
-    """The total pool (parts x part_rows) /health or /metrics reports, or None."""
-    parts, rows = c.get("kv_shard.parts"), c.get("kv_shard.part_rows")
-    return int(parts * rows) if parts and rows else None
-
-
-def put_spill_rank(out: dict, rank: int, name: str, value):
-    out[f"spill.{name}.rank{rank}"] = value
-
-
-def aggregate_spill(out: dict):
-    """spill.<name> from every spill.<name>.rank<N> (sum, min for SPILL_MIN, max for SPILL_MAX); leaves existing
-    aggregates alone."""
-    per = {}
-    for k, v in out.items():
-        if k.startswith("spill.") and ".rank" in k:
-            name, _, r = k[len("spill."):].rpartition(".rank")
-            if r.isdigit():
-                per.setdefault(name, []).append(v)
-    for name, vs in per.items():
-        out.setdefault("spill." + name, min(vs) if name in SPILL_MIN else max(vs) if name in SPILL_MAX else sum(vs))
-
-
-def rank_values(c: dict, name: str) -> dict:
-    """{rank: value} of a tier counter (empty when the server reports none per rank)."""
-    out = {}
-    pre = f"spill.{name}.rank"
-    for k, v in c.items():
-        if k.startswith(pre) and k[len(pre):].isdigit():
-            out[int(k[len(pre):])] = v
-    return dict(sorted(out.items()))
-
-
-def rank_deltas(before: dict, after: dict, name: str) -> dict:
-    """{rank: after - before} of a tier counter per rank."""
-    return {r: v - before.get(f"spill.{name}.rank{r}", 0) for r, v in rank_values(after, name).items()}
-
-
-def flatten(prefix: str, obj, out: dict):
-    for k, v in obj.items():
-        key = f"{prefix}{k}"
-        if isinstance(v, bool):
-            continue
-        if isinstance(v, (int, float)):
-            out[key] = v
-        elif isinstance(v, dict):
-            flatten(key + ".", v, out)
+def split_metric(key):
+    name, sep, tail = key.partition("{")
+    if not sep:
+        return name, {}
+    if not tail.endswith("}"):
+        raise TelemetryError("invalid metric labels")
+    body, labels, at = tail[:-1], {}, 0
+    while at < len(body):
+        match = _LABEL.match(body, at)
+        if not match or match[1] in labels:
+            raise TelemetryError(f"invalid or duplicate labels for {name}")
+        labels[match[1]] = re.sub(r'\\([\\n"])', lambda m: "\n" if m[1] == "n" else m[1], match[2])
+        at = match.end()
+        if at == len(body) and body.endswith(","):
+            raise TelemetryError(f"trailing label comma for {name}")
+    return name.removeprefix("tensorfold:"), labels
 
 
 def parse_metrics(text: str) -> dict:
-    """Prometheus text -> {name without the `tensorfold:` prefix: value}; labelled samples keep their labels."""
+    """Parse text exposition strictly, preserving escaped labels and optional timestamps."""
     out = {}
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
         if not line or line.startswith("#"):
             continue
+        match = _SAMPLE.fullmatch(line)
+        if not match:
+            raise TelemetryError(f"malformed Prometheus sample at line {number}")
+        name, labels = split_metric(match[1] + (match[2] or ""))
         try:
-            name, value = line.rsplit(" ", 1)
-            out[name.split(":", 1)[1] if name.startswith("tensorfold:") else name] = float(value)
-        except (ValueError, IndexError):
-            continue
+            value = float(match[3])
+        except ValueError as e:
+            raise TelemetryError(f"invalid sample value at line {number}") from e
+        if not math.isfinite(value):
+            raise TelemetryError(f"non-finite sample at line {number}")
+        key = metric_key(name, labels)
+        if key in out:
+            raise TelemetryError(f"duplicate sample {key}")
+        out[key] = value
     return out
 
 
-def metrics_counters(m: dict) -> dict:
-    """/metrics families mapped onto the /health flat names (prompt_cache_x -> prompt_cache.x; spill_x{rank="N"} ->
-    spill.x.rankN, and spill.x over the ranks)."""
-    out = {}
-    for k, v in m.items():
-        labels = {}
-        if k.endswith("}") and "{" in k:
-            k, _, lab = k[:-1].partition("{")
-            for part in lab.split(","):
-                n_, _, v_ = part.partition("=")
-                labels[n_.strip()] = v_.strip().strip('"')
-        if labels:
-            if k.startswith("spill_") and set(labels) == {"rank"} and labels["rank"].isdigit():
-                put_spill_rank(out, int(labels["rank"]), k[len("spill_"):], v)
-            elif k.startswith("kv_shard_part_") and set(labels) == {"part"} and labels["part"].isdigit():
-                out[f"kv_shard.part{labels['part']}.{k[len('kv_shard_part_'):]}"] = v
-            continue              # other labelled families (pools, histograms) are not counters the checks read
-        if k.startswith("prompt_cache_"):
-            out["prompt_cache." + k[len("prompt_cache_"):]] = v
-        elif k.startswith("spill_"):
-            out["spill." + k[len("spill_"):]] = v
-        elif k.startswith("kv_shard_"):
-            out["kv_shard." + k[len("kv_shard_"):]] = v
-        elif k in ("chats_continued", "chats_continued_prefill_tokens"):
-            out[k] = v
-    aggregate_spill(out)
+def sample(c, name, **labels):
+    key = metric_key(name, labels)
+    if key not in c:
+        raise TelemetryError(f"missing required metric {key}")
+    return c[key]
+
+
+def feature_state(c, rank, feature):
+    states = [state for state in ("active", "disabled", "unsupported")
+              if c.get(metric_key("telemetry_feature_info", {"rank": rank, "feature": feature, "state": state})) == 1]
+    if len(states) != 1:
+        raise TelemetryError(f"rank {rank}: missing/ambiguous feature {feature}")
+    return states[0]
+
+
+def require_group(c, group, ranks=None):
+    ranks = tuple(ranks if ranks is not None else getattr(c, "sources", {0: ""}))
+    if not ranks:
+        raise TelemetryError("no rank targets configured")
+    for rank in ranks:
+        state = feature_state(c, rank, group)
+        if state != "active":
+            raise TelemetryError(f"rank {rank}: requested {group} is {state}")
+        names = SESSION_FIELDS if group == "sessions" else ["spill_" + n for n in SPILL_FIELDS] if group == "spill" else []
+        for name in names:
+            sample(c, name, rank=rank)
+        if group == "sessions":
+            for tier in ("ram", "nvme"):
+                sample(c, "session_resumes_total", rank=rank, tier=tier)
+        elif group == "spill":
+            sample(c, "spill_disk_free_sample_timestamp_seconds", rank=rank)
+            for outcome in ("recovered", "rejected", "invalid"):
+                sample(c, "spill_recovery_total", rank=rank, outcome=outcome)
+            for histogram in ("spill_restore_seconds", "spill_write_seconds"):
+                count = sample(c, histogram + "_count", rank=rank)
+                sample(c, histogram + "_sum", rank=rank)
+                if sample(c, histogram + "_bucket", rank=rank, le="+Inf") != count:
+                    raise TelemetryError(f"rank {rank}: {histogram} +Inf/count mismatch")
+        elif group == "logical_pool":
+            if rank != 0:
+                raise TelemetryError("logical pool belongs to rank 0 only")
+            for field in POOL_FIELDS:
+                sample(c, "kv_pool_" + field + "_tokens", pool="main")
+    return c
+
+
+class Counters(dict):
+    def __init__(self):
+        super().__init__()
+        self.sources = {}
+        self.world = None
+
+
+def validate_rank(c, expected_rank):
+    identities = [(labels, value) for key, value in c.items()
+                  for name, labels in [split_metric(key)] if name == "rank_info"]
+    if len(identities) != 1:
+        raise TelemetryError(f"rank {expected_rank}: expected exactly one rank_info")
+    labels, value = identities[0]
+    if set(labels) != {"rank", "world"} or labels["rank"] != str(expected_rank) or value != 1:
+        raise TelemetryError(f"rank {expected_rank}: endpoint identity mismatch")
+    if not labels["world"].isascii() or not labels["world"].isdigit() or int(labels["world"]) <= expected_rank:
+        raise TelemetryError(f"rank {expected_rank}: invalid world identity")
+    for key in c:
+        name, row_labels = split_metric(key)
+        if "rank" in row_labels and row_labels["rank"] != str(expected_rank):
+            raise TelemetryError(f"rank {expected_rank}: foreign-rank sample {name}")
+        if expected_rank != 0 and name.startswith(("kv_pool_", "scheduler_", "requests_", "prefill_")):
+            raise TelemetryError(f"rank {expected_rank}: duplicated logical family {name}")
+    sample(c, "telemetry_snapshot_timestamp_seconds", rank=expected_rank)
+    sample(c, "telemetry_last_work_timestamp_seconds", rank=expected_rank)
+    phases = [v for k, v in c.items() for n, lab in [split_metric(k)] if n == "telemetry_phase_info"]
+    if phases != [1]:
+        raise TelemetryError(f"rank {expected_rank}: missing/ambiguous producer phase")
+    return int(labels["world"])
+
+
+def rank_values(c, name, **labels):
+    return {int(lab["rank"]): value for key, value in c.items()
+            for n, lab in [split_metric(key)] if n == name and lab.get("rank", "").isdigit()
+            and all(lab.get(k) == str(v) for k, v in labels.items())}
+
+
+def rank_deltas(before, after, name, **labels):
+    old, new = rank_values(before, name, **labels), rank_values(after, name, **labels)
+    if old.keys() != new.keys() or not new:
+        raise TelemetryError(f"{name}: missing or changed rank observations")
+    out = {rank: value - old[rank] for rank, value in new.items()}
+    if any(value < 0 for value in out.values()):
+        raise TelemetryError(f"{name}: counter reset during scenario")
     return out
 
 
-def health_counters(h: dict) -> dict:
-    """/health's numeric fields flattened (nested ones dotted); prompt_cache.spill per rank as spill.<name>.rank<N>
-    (the engine's array of {rank, ...}; a single object, as an older fake gave, counts as rank 0)."""
-    out = {}
-    if not isinstance(h, dict) or "error" in h:
-        return out
-    flatten("", h, out)
-    sp = (h.get("prompt_cache") or {}).get("spill") if isinstance(h.get("prompt_cache"), dict) else None
-    ranks = sp if isinstance(sp, list) else [sp] if isinstance(sp, dict) else []
-    for i, o in enumerate(ranks):
-        if not isinstance(o, dict):
-            continue
-        r = o.get("rank", i)
-        for k, v in o.items():
-            if k != "rank" and isinstance(v, (int, float)) and not isinstance(v, bool):
-                put_spill_rank(out, int(r), k, v)
-    for k in [k for k in out if k.startswith("prompt_cache.spill.")]:
-        del out[k]
-    pp = (h.get("kv_shard") or {}).get("per_part") if isinstance(h.get("kv_shard"), dict) else None
-    for i, o in enumerate(pp if isinstance(pp, list) else []):
-        if isinstance(o, dict):
-            p = o.get("part", i)
-            for k, v in o.items():
-                if k != "part" and isinstance(v, (int, float)) and not isinstance(v, bool):
-                    out[f"kv_shard.part{p}.{k}"] = v
-    aggregate_spill(out)
-    return out
+def kv_pool(c):
+    return sample(c, "kv_pool_capacity_tokens", pool="main")
+
+
+def telemetry_snapshot(document, expected_rank=0):
+    """Read the real additive JSON Snapshot, not /health or a synthetic cache object."""
+    s = document.get("telemetry") if isinstance(document, dict) else None
+    if not isinstance(s, dict) or s.get("rank") != expected_rank:
+        raise TelemetryError(f"rank {expected_rank}: missing/mismatched telemetry Snapshot")
+    if not isinstance(s.get("world"), int) or s["world"] <= expected_rank:
+        raise TelemetryError("invalid Snapshot world")
+    if not isinstance(s.get("features"), list) or len(s["features"]) != len(FEATURES):
+        raise TelemetryError("missing Snapshot feature states")
+    if any(v not in ("active", "disabled", "unsupported") for v in s["features"]):
+        raise TelemetryError("invalid Snapshot feature state")
+    for field in ("sampled_at_ns", "last_work_ns", "phase"):
+        if field not in s:
+            raise TelemetryError(f"missing Snapshot {field}")
+    return s
 
 
 class Server:
-    def __init__(self, url: str, model: str = DEFAULT_MODEL, timeout: float = 1800, seed: int = 1234):
+    def __init__(self, url: str, model: str = DEFAULT_MODEL, timeout: float = 1800, seed: int = 1234,
+                 rank_urls=None, rank_key_files=None, metrics_key_file=None):
         url = url.rstrip("/")
         if url.endswith("/v1"):
             url = url[:-3]
         self.url, self.model, self.timeout, self.seed = url, model, timeout, seed
+        self.rank_urls = dict(_rank_urls if rank_urls is None else rank_urls)
+        self.rank_key_files = dict(_rank_key_files if rank_key_files is None else rank_key_files)
+        self.metrics_key_file = _metrics_key_file if metrics_key_file is None else metrics_key_file
+        self.counter_sources = {}
 
     # ------------------------------------------------------------------ plain requests
     def get(self, path: str, timeout: float = 15, raw: bool = False):
@@ -332,13 +403,45 @@ class Server:
             time.sleep(2)
         return False
 
+    def load(self):
+        return self.get("/v1/load")
+
+    def snapshot(self):
+        return telemetry_snapshot(self.load(), 0)
+
     def counters(self) -> dict:
-        """Every numeric /health field (nested ones dotted), with /metrics filling what /health lacks."""
-        out = health_counters(self.health())
-        text = self.get("/metrics", raw=True)
-        if text:
-            for k, v in metrics_counters(parse_metrics(text)).items():
-                out.setdefault(k, v)
+        """One independently fetched, identity-checked scrape per configured rank."""
+        targets = {0: self.url, **self.rank_urls}
+        out, seen = Counters(), set()
+        for rank, url in sorted(targets.items()):
+            url = url.rstrip("/")
+            endpoint = url if url.endswith("/metrics") else url + "/metrics"
+            parsed = urllib.parse.urlsplit(endpoint)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                raise TelemetryError(f"rank {rank}: invalid metrics URL (credentials belong in key files)")
+            if endpoint in seen:
+                raise TelemetryError("rank endpoints must be independent, not the same URL")
+            seen.add(endpoint)
+            key = file_key(self.rank_key_files.get(rank) or self.metrics_key_file, "--metrics-key-file") \
+                if rank in self.rank_urls else api_key()
+            try:
+                with OPENER.open(urllib.request.Request(endpoint, headers=headers(key)), timeout=15) as response:
+                    raw = response.read(8 * 1024 * 1024 + 1)
+                if len(raw) > 8 * 1024 * 1024:
+                    raise TelemetryError(f"rank {rank}: metrics response exceeds 8 MiB")
+                values = parse_metrics(raw.decode("utf-8"))
+            except (OSError, ValueError, UnicodeError) as e:
+                raise TelemetryError(f"rank {rank}: metrics unavailable ({redact(str(e))})") from e
+            world = validate_rank(values, rank)
+            if out.world is not None and world != out.world:
+                raise TelemetryError("rank endpoints disagree on world identity")
+            out.world = world
+            overlap = out.keys() & values.keys()
+            if overlap:
+                raise TelemetryError(f"rank {rank}: duplicate metric across sources: {sorted(overlap)[0]}")
+            out.update(values)
+            out.sources[rank] = endpoint
+        self.counter_sources = dict(out.sources)
         return out
 
     def tokenize(self, messages: list):
@@ -447,17 +550,26 @@ class Server:
             conn.close()
         row["cancelled"] = cut.is_set() and finish is None
         u2 = usage or {}
-        tsha = tf.get("token_sha")
+        tsha, hash_field = token_hash(tf)
         row.update({"prompt_tokens": u2.get("prompt_tokens"), "completion_tokens": u2.get("completion_tokens"),
                     "cached_tokens": (u2.get("prompt_tokens_details") or {}).get("cached_tokens", tf.get("cached_tokens")),
-                    "finish_reason": finish, "token_sha": tsha or sha(text), "token_sha_source": "server" if tsha else "text",
+                    "finish_reason": finish, "token_sha": tsha, "token_sha_source": "server" if tsha else None,
+                    "token_sha_field": hash_field,
                     "text_sha": sha(text), "text_len": len(text), "events": events,
                     "ttft": round(ttft, 4) if ttft is not None else None,
                     "max_gap": round(max(gaps), 4) if gaps else None, "gaps": len(gaps),
                     "seconds": round(time.monotonic() - t0, 3)})
+        if not tsha and not row["cancelled"] and "error" not in row:
+            row["error"] = "missing/invalid full server token_sha256"
         if keep_text:
             row["text"] = text
         return row
+
+
+def token_hash(tf):
+    field = "token_sha256" if "token_sha256" in tf else "token_sha"
+    value = tf.get(field)
+    return (value.lower() if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) else None), field
 
 
 def result_row(messages, r: dict) -> dict:
@@ -475,40 +587,43 @@ def result_row(messages, r: dict) -> dict:
     except (KeyError, IndexError, TypeError) as e:
         out["error"] = f"unexpected reply shape: {e}: {str(r)[:200]}"
         return out
-    tsha = tf.get("token_sha")
+    tsha, hash_field = token_hash(tf)
     out.update({"prompt_tokens": u.get("prompt_tokens"), "completion_tokens": u.get("completion_tokens"),
-                "finish_reason": ch.get("finish_reason"), "token_sha": tsha or sha(text),
-                "token_sha_source": "server" if tsha else "text", "text_sha": sha(text), "text_len": len(text),
+                "finish_reason": ch.get("finish_reason"), "token_sha": tsha,
+                "token_sha_source": "server" if tsha else None, "token_sha_field": hash_field,
+                "text_sha": sha(text), "text_len": len(text),
                 "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens", tf.get("cached_tokens")),
                 "prefill_seconds": tf.get("prefill_seconds"), "seconds": round(r.get("_seconds", 0), 3)})
+    if not tsha:
+        out["error"] = "missing/invalid full server token_sha256"
     return out
 
 
-def same_reply(base: dict, got: dict, allow_weak: bool = False):
-    """(ok, detail): got's reply equals the baseline's. Strong (server token_sha on both sides) unless allow_weak."""
+def same_reply(base: dict, got: dict):
+    """Only equal complete server token-ID SHA256 digests qualify as exact."""
     if base is None:
         return False, "no baseline row"
-    if "error" in got:
-        return False, f"request error: {got['error']}"
-    if "error" in base:
-        return False, f"baseline row has an error: {base['error']}"
+    for label, row in (("baseline", base), ("request", got)):
+        if row.get("error"):
+            return False, f"{label} error: {row['error']}"
+        value = row.get("token_sha")
+        if row.get("token_sha_source") != "server" or not isinstance(value, str) \
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            return False, f"{label}: missing full server token_sha256 (text/truncated hashes cannot qualify)"
     if base.get("prompt_sha") != got.get("prompt_sha"):
-        return False, "prompt differs from the baseline's (different salt or shapes)"
-    strong = base.get("token_sha_source") == "server" and got.get("token_sha_source") == "server"
-    if strong:
-        ok = base["token_sha"] == got["token_sha"]
-        return ok, f"token_sha {'equal' if ok else 'DIFFERS'} ({got['token_sha'][:12]} vs baseline {base['token_sha'][:12]})"
-    ok = base.get("text_sha") == got.get("text_sha")
-    if not allow_weak:
-        return False, f"WEAK: no server token_sha on {'both' if base.get('token_sha_source') != 'server' and got.get('token_sha_source') != 'server' else 'one'} side(s); text {'equal' if ok else 'differs'} (use --allow-weak to accept)"
-    return ok, f"text_sha {'equal' if ok else 'DIFFERS'} (weak: --allow-weak)"
+        return False, "prompt differs from baseline"
+    ok = base["token_sha"].lower() == got["token_sha"].lower()
+    return ok, f"token_sha256 {'equal' if ok else 'DIFFERS'}"
 
 
 def delta(before: dict, after: dict, key: str):
     """after - before for a counter, None when the server does not report it."""
-    if key not in after:
-        return None
-    return after[key] - before.get(key, 0)
+    if key not in before or key not in after:
+        raise TelemetryError(f"missing required counter {key}")
+    value = after[key] - before[key]
+    if value < 0:
+        raise TelemetryError(f"counter reset during scenario: {key}")
+    return value
 
 
 def deltas(before: dict, after: dict, keys) -> dict:
@@ -641,11 +756,9 @@ SPILL_MARKER = ".dsv41-tensorfold-spill"
 
 
 def kind_of(path: str) -> str:
-    """spill-store's layout: blocks/<name>.blk, points/<key>.{ids,st,man}; its temporaries 'temp'; the recipe's root
-    marker (SPILL_MARKER, exactly that name at the root) 'marker'; anything else is 'other'."""
+    """Canonical native sessions are one .tfs file per entry, committed via .tmp + rename."""
     if path == SPILL_MARKER:
         return "marker"
-    for ext, kind in ((".blk", "block"), (".st", "small"), (".man", "manifest"), (".ids", "ids")):
-        if path.endswith(ext):
-            return kind
-    return "temp" if ".tmp" in path or path.rsplit("/", 1)[-1].startswith(".") else "other"
+    if path.endswith(".tmp"):
+        return "temp"
+    return "session" if path.endswith(".tfs") else "other"

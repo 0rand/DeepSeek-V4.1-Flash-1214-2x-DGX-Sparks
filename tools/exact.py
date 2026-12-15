@@ -6,9 +6,9 @@
   python3 -I exact.py compare old.json new.json                                   # exit 1 on any mismatch
 
 record sends a fixed prompt set (greedy: temperature 0 + seed, thinking off, non-streaming) and stores per prompt:
-prompt/completion tokens, finish reason, tensorfold.token_sha (sha256 of the reply token ids; falls back to sha256 of the
-exact text and says so), text sha256, cached tokens. It also runs intra-run checks (repeat == first, resume suffix replayed,
-8 concurrent == the same 8 solo) and exits 1 if one fails or a request errored.
+prompt/completion tokens, the finish reason, and a full server token-ID SHA-256 (tensorfold.token_sha256, or legacy
+tensorfold.token_sha only when the canonical field is absent). Missing, malformed or shortened hashes fail the record;
+text hashes are diagnostic only. It also checks repeat == first, resume suffix replayed, and concurrent == solo replies.
 Prompt set 2 (meta.prompt_set; a set-1 record cannot be used with --like). Cases: len_1, len_100, len_2048, len_2049,
 len_4096, len_8000, len_20000, len_30000, len_50000, len_64000, len_100000 (cold: own salt per case; >=30000 sized from
 a fit of the 8000/20000 calibrations, check prompt_tokens), conv_A1 B1 C1 A2 B2 C2 A3 (C1 scenario: 3 conversations with distinct
@@ -88,6 +88,20 @@ def sha(s) -> str:
     return hashlib.sha256(s if isinstance(s, bytes) else s.encode("utf-8")).hexdigest()
 
 
+def full_sha256(value):
+    """Return a normalized full SHA-256 digest, never a prefix or a hash of fallback text."""
+    if isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value):
+        return value.lower()
+    return None
+
+
+def token_ids_sha256(ids):
+    """Preserve the public server encoding: comma-separated unsigned decimal token IDs, without a trailing comma."""
+    if not isinstance(ids, list) or any(type(t) is not int or not 0 <= t <= 0xffffffff for t in ids):
+        raise ValueError("token_ids must be an array of unsigned 32-bit integers")
+    return sha(",".join(str(t) for t in ids))
+
+
 _units_cache = {}
 
 
@@ -149,14 +163,35 @@ class Runner:
         except (KeyError, IndexError, TypeError) as e:
             out["error"] = f"unexpected reply shape: {e}: {str(r)[:200]}"
             return out
-        tsha = tf.get("token_sha")
+        if not isinstance(tf, dict):
+            out["error"] = "unexpected reply shape: tensorfold must be an object"
+            return out
+        hash_field = "token_sha256" if "token_sha256" in tf else "token_sha"
+        received_hash = tf.get(hash_field)
+        tsha = full_sha256(received_hash)
         out.update({
             "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": u.get("completion_tokens"),
             "finish_reason": ch.get("finish_reason"),
-            "token_sha": tsha if tsha else sha(text), "token_sha_source": "server" if tsha else "text",
+            "token_sha": tsha if tsha is not None else received_hash,
+            "token_sha_source": "server" if tsha is not None else "invalid" if hash_field in tf else "missing",
+            "token_sha_field": hash_field,
             "text_sha": sha(text), "text_len": len(text),
             "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens", tf.get("cached_tokens")),
             "drafts": tf.get("drafts"), "sampling": tf.get("sampling"), "seconds": round(r["_seconds"], 3)})
+        if tsha is None:
+            out["error"] = (f"tensorfold.{hash_field} must contain a full 64-hex token-ID SHA-256; "
+                            "text hashes cannot qualify exactness")
+        if "token_ids" in tf:
+            out["token_ids"] = tf["token_ids"]
+            try:
+                recomputed = token_ids_sha256(tf["token_ids"])
+            except ValueError as e:
+                out["error"] = f"tensorfold.{e}"
+            else:
+                if tsha is not None and tsha != recomputed:
+                    out["error"] = f"tensorfold.{hash_field} does not match the SHA-256 of tensorfold.token_ids"
+            if "error" in out:
+                out["token_sha_source"] = "invalid" if hash_field in tf else "missing"
         out["_text"] = text
         if self.a.keep_text:
             out["text"] = text
@@ -291,7 +326,10 @@ def record(a) -> int:
         log(f"  check {name}: {'ok' if ok else 'FAIL'} {detail}")
 
     def same(x, y):
-        return "error" not in cases[x] and "error" not in cases[y] and cases[x]["token_sha"] == cases[y]["token_sha"]
+        return ("error" not in cases[x] and "error" not in cases[y]
+                and cases[x].get("token_sha_source") == cases[y].get("token_sha_source") == "server"
+                and full_sha256(cases[x].get("token_sha")) is not None
+                and full_sha256(cases[x].get("token_sha")) == full_sha256(cases[y].get("token_sha")))
     chk("repeat_2048 == len_2048", same("repeat_2048", "len_2048"))
     chk("resume_1_again == resume_1", same("resume_1_again", "resume_1"))
     for i in range(1, streams + 1):
@@ -305,9 +343,10 @@ def record(a) -> int:
         else:
             chk(f"{nm} cache hit (cached_tokens>0)", c > 0, f"cached={c}")
     drafts_seen = sorted({str(c.get("drafts")) for c in cases.values() if "error" not in c})
-    weak = sorted(n for n, c in cases.items() if "error" not in c and c.get("token_sha_source") != "server")
+    weak = sorted(n for n, c in cases.items()
+                  if c.get("token_sha_source") != "server" or full_sha256(c.get("token_sha")) is None)
     if weak:
-        log(f"WARNING: the server gave no tensorfold.token_sha for {len(weak)} case(s): this record is WEAK (text hash only); compare refuses it without --allow-weak")
+        log(f"FAIL: {len(weak)} case(s) lack a valid full server token-ID SHA-256; this receipt cannot qualify exactness")
     meta = {"schema": SCHEMA, "prompt_set": PROMPT_SET, "conc_streams": streams, "weak": bool(weak), "label": a.label, "drafts_label": a.drafts, "drafts_observed": drafts_seen,
             "url": a.url, "model": a.model, "salt": salt, "seed": a.seed, "max_tokens": a.max_tokens, "shape": shape,
             "like": a.like, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -321,8 +360,84 @@ def record(a) -> int:
     return 1 if errors or bad else 0
 
 
-def compare(pa, pb, allow_weak=False) -> int:
-    A, B = json.load(open(pa)), json.load(open(pb))
+def receipt_problems(doc):
+    """Reject malformed receipts before matching fields can accidentally agree on missing or weak values."""
+    if not isinstance(doc, dict):
+        return ["receipt must be an object"]
+    meta, cases, checks = doc.get("meta"), doc.get("cases"), doc.get("checks")
+    problems = []
+    if not isinstance(meta, dict):
+        problems.append("meta must be an object")
+    else:
+        if meta.get("weak"):
+            problems.append("WEAK record: full server token-ID SHA-256 is mandatory")
+        for key in ("salt", "model"):
+            if not isinstance(meta.get(key), str) or not meta[key]:
+                problems.append(f"meta.{key} must be a nonempty string")
+        for key in ("seed", "max_tokens"):
+            if type(meta.get(key)) is not int:
+                problems.append(f"meta.{key} must be an integer")
+        if "conc_streams" in meta and meta["conc_streams"] not in (4, 8):
+            problems.append("meta.conc_streams must be 4 or 8")
+    if not isinstance(checks, list):
+        problems.append("checks must be an array")
+    else:
+        for i, check in enumerate(checks):
+            if (not isinstance(check, dict) or type(check.get("ok")) is not bool
+                    or not isinstance(check.get("check"), str) or not isinstance(check.get("detail"), str)):
+                problems.append(f"checks[{i}] is malformed")
+    if not isinstance(cases, dict) or not cases:
+        problems.append("cases must be a nonempty object")
+        return problems
+    for name, row in cases.items():
+        if not isinstance(row, dict):
+            problems.append(f"{name}: case must be an object")
+            continue
+        if "error" in row:
+            problems.append(f"{name}: request error: {row['error']}")
+            continue
+        if row.get("token_sha_source") != "server":
+            problems.append(f"{name}: full server token-ID SHA-256 required, not {row.get('token_sha_source')!r}")
+        if full_sha256(row.get("token_sha")) is None:
+            problems.append(f"{name}: token_sha must be a full 64-hex token-ID SHA-256")
+        if "token_sha_field" in row and row["token_sha_field"] not in ("token_sha256", "token_sha"):
+            problems.append(f"{name}: unrecognized token_sha_field")
+        if "token_ids" in row:
+            try:
+                recomputed = token_ids_sha256(row["token_ids"])
+            except ValueError as e:
+                problems.append(f"{name}: {e}")
+            else:
+                if full_sha256(row.get("token_sha")) != recomputed:
+                    problems.append(f"{name}: token_sha does not match the SHA-256 of token_ids")
+        for key in ("prompt_sha", "text_sha"):
+            if full_sha256(row.get(key)) is None:
+                problems.append(f"{name}: {key} must be a full 64-hex SHA-256")
+        for key in ("prompt_tokens", "completion_tokens"):
+            if type(row.get(key)) is not int or row[key] < 0:
+                problems.append(f"{name}: {key} must be a nonnegative integer")
+        if not isinstance(row.get("finish_reason"), str) or not row["finish_reason"]:
+            problems.append(f"{name}: finish_reason must be a nonempty string")
+    return problems
+
+
+def compare(pa, pb) -> int:
+    docs = []
+    for who, path in (("A", pa), ("B", pb)):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"MISMATCH {who}: cannot read receipt {path}: {e}")
+            return 1
+        problems = receipt_problems(doc)
+        if problems:
+            for problem in problems:
+                print(f"MISMATCH {who}: {problem}")
+            print(f"RESULT: DIFFERENT ({len(problems)} invalid receipt field(s))")
+            return 1
+        docs.append(doc)
+    A, B = docs
     bad = 0
     ma, mb = A["meta"], B["meta"]
     print(f"A: {pa} label={ma.get('label')!r} drafts={ma.get('drafts_label')}/{ma.get('drafts_observed')} {ma.get('time')}")
@@ -334,14 +449,7 @@ def compare(pa, pb, allow_weak=False) -> int:
     if ma.get("drafts_observed") != mb.get("drafts_observed"):
         print(f"note: drafts differ ({ma.get('drafts_observed')} vs {mb.get('drafts_observed')}): drafted must equal undrafted")
     for who, d in (("A", A), ("B", B)):
-        if d["meta"].get("weak") or any(c.get("token_sha_source") == "text" for c in d["cases"].values() if "error" not in c):
-            if allow_weak:
-                print(f"note: {who} is a WEAK record (no server token_sha); only text hashes were compared (--allow-weak)")
-            else:
-                print(f"MISMATCH {who} is a WEAK record (no tensorfold.token_sha from the server); refusing to call it identical (use --allow-weak to accept text hashes)")
-                bad += 1
-    for who, d, p in (("A", A, pa), ("B", B, pb)):
-        for c in d.get("checks", []):
+        for c in d["checks"]:
             if not c["ok"]:
                 print(f"MISMATCH {who} intra-run check failed: {c['check']} {c['detail']}")
                 bad += 1
@@ -366,11 +474,8 @@ def compare(pa, pb, allow_weak=False) -> int:
         for k in ("prompt_sha", "prompt_tokens", "completion_tokens", "finish_reason", "text_sha"):
             if a.get(k) != b.get(k):
                 diffs.append(f"{k}: {a.get(k)} vs {b.get(k)}")
-        if a.get("token_sha_source") == b.get("token_sha_source"):
-            if a["token_sha"] != b["token_sha"]:
-                diffs.append(f"token_sha({a['token_sha_source']}): {a['token_sha'][:16]} vs {b['token_sha'][:16]}")
-        else:
-            print(f"note {n}: token_sha sources differ ({a.get('token_sha_source')} vs {b.get('token_sha_source')}); text_sha decides")
+        if full_sha256(a["token_sha"]) != full_sha256(b["token_sha"]):
+            diffs.append(f"token_sha(server): {a['token_sha'][:16]} vs {b['token_sha'][:16]}")
         if diffs:
             bad += 1
             print(f"MISMATCH {n}: " + "; ".join(diffs) + f"; cached(A/B)={a.get('cached_tokens')}/{b.get('cached_tokens')}")
@@ -401,10 +506,9 @@ def main() -> int:
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")
-    c.add_argument("--allow-weak", action="store_true", help="accept records without the server's token_sha (text hashes only)")
     a = ap.parse_args()
     if a.mode == "compare":
-        return compare(a.a, a.b, a.allow_weak)
+        return compare(a.a, a.b)
     a.url = a.url.rstrip("/")
     if a.url.endswith("/v1"):
         a.url = a.url[:-3]

@@ -1,0 +1,1052 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 93a127af..bae416be 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -22,6 +22,9 @@ pub const EmbeddingImageItem = lanes.embedding.ImageItem;
+ pub const EmbeddingVideoItem = lanes.embedding.VideoItem;
+ pub const embedding_vector = @import("embedding_vector.zig");
+ pub const load_ledger = @import("load_ledger.zig");
++pub const telemetry = @import("telemetry.zig");
++pub const telemetry_prom = @import("telemetry_prom.zig");
++pub const media_telemetry = @import("media_telemetry.zig");
+ pub const kv_ledger = @import("kv_ledger.zig");
+ pub const execution_witness = @import("engine_witness.zig");
+ pub const myelin_api = @import("myelin_api.zig");
+@@ -508,4 +511,7 @@ test {
+     _ = @import("engine_capabilities.zig");
+     _ = cache_room;
+     _ = @import("rows_header_test.zig");
++    _ = @import("telemetry.zig");
++    _ = @import("telemetry_prom.zig");
++    _ = @import("media_telemetry.zig");
+ }
+diff --git a/zig/src/core/engine_stats.zig b/zig/src/core/engine_stats.zig
+index 51594d9c..10cca42d 100644
+--- a/zig/src/core/engine_stats.zig
++++ b/zig/src/core/engine_stats.zig
+@@ -1,5 +1,7 @@
+ //! Counters reported by an engine when one reply ends.
+ 
++pub const RequestTelemetry = @import("request_telemetry.zig").Snapshot;
++
+ pub const Stats = struct {
+     rounds: u64 = 0,
+     grammar: ?@import("lanes").grammar_time.Sum = null,
+@@ -27,4 +29,8 @@ pub const Stats = struct {
+     remote_prefix: u32 = 0,
+     /// remote_prefix again when this reply pulled its prefix over the link; 0 when a kept remote state was restored.
+     pulled_prefix: u32 = 0,
++    /// Native request-local availability, terminal phase and full committed-token receipt.
++    telemetry: ?RequestTelemetry = null,
++    /// Source-owned proposals and committed verification populations, never compatibility-total guesses.
++    speculation: ?@import("lanes").spec_metrics.Stats = null,
+ };
+diff --git a/zig/src/core/engine_status.zig b/zig/src/core/engine_status.zig
+index 438ffa80..06f39a71 100644
+--- a/zig/src/core/engine_status.zig
++++ b/zig/src/core/engine_status.zig
+@@ -27,6 +27,8 @@ pub const MemorySource = struct {
+ };
+ 
+ pub const Status = struct {
++    /// Immutable CPU telemetry, copied by the model's owner before publication.
++    telemetry: ?@import("telemetry.zig").Snapshot = null,
+     healthy: bool = true,
+     failure: ?[]const u8 = null,
+     stop: ?[]const u8 = null,
+diff --git a/zig/src/core/telemetry.zig b/zig/src/core/telemetry.zig
+new file mode 100644
+index 00000000..33a7f196
+--- /dev/null
++++ b/zig/src/core/telemetry.zig
+@@ -0,0 +1,200 @@
++//! Fixed CPU telemetry values. Producers own counters; readers copy published values and never enter a backend.
++const std = @import("std");
++
++pub const Histogram = struct {
++    pub const bounds_ns = [_]u64{
++        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
++        10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000,
++        1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000,
++    };
++    /// Cumulative finite buckets; +Inf is count. All storage is owned by the value.
++    buckets: [bounds_ns.len]u64 = @splat(0),
++    count: u64 = 0,
++    sum_ns: u64 = 0,
++
++    pub fn observeNs(h: *Histogram, ns: u64) void {
++        h.count +|= 1;
++        h.sum_ns +|= ns;
++        for (bounds_ns, &h.buckets) |bound, *bucket| if (ns <= bound) {
++            bucket.* +|= 1;
++        };
++    }
++
++    pub fn merge(h: *Histogram, other: *const Histogram) void {
++        h.count +|= other.count;
++        h.sum_ns +|= other.sum_ns;
++        for (&h.buckets, other.buckets) |*bucket, n| bucket.* +|= n;
++    }
++};
++
++pub const Feature = enum { sessions, spill, logical_pool, resource, graph, engram, transport, vision, startup, memory_floor, tool_emission, tool_execution, compute_execution };
++pub const FeatureState = enum { active, disabled, unsupported };
++pub const Features = [std.enums.values(Feature).len]FeatureState;
++pub const Phase = enum { loading, idle, prefill, decode, restore, blocked, draining, parked, failed, nonpreemptible };
++
++pub const Session = struct {
++    ram_entries: u64 = 0,
++    ram_bounded_bytes: u64 = 0,
++    ram_kv_bytes: u64 = 0,
++    resumes_ram_total: u64 = 0,
++    resumes_nvme_total: u64 = 0,
++    evictions_total: u64 = 0,
++    drops_total: u64 = 0,
++    covered_drops_total: u64 = 0,
++};
++
++pub const Spill = struct {
++    budget_bytes: u64 = 0,
++    charged_bytes: u64 = 0,
++    stored_bytes: u64 = 0,
++    entries: u64 = 0,
++    written_total: u64 = 0,
++    written_bytes_total: u64 = 0,
++    loaded_total: u64 = 0,
++    loaded_tokens_total: u64 = 0,
++    loaded_bytes_total: u64 = 0,
++    restores_active: u64 = 0,
++    writes_pending: u64 = 0,
++    write_failed_total: u64 = 0,
++    crc_failed_total: u64 = 0,
++    load_failed_total: u64 = 0,
++    load_unfit_total: u64 = 0,
++    disk_free_bytes: ?u64 = null,
++    disk_free_sampled_at_ns: u64 = 0,
++    recovery_recovered_total: u64 = 0,
++    recovery_rejected_total: u64 = 0,
++    recovery_invalid_total: u64 = 0,
++    restore_seconds: Histogram = .{},
++    write_seconds: Histogram = .{},
++};
++
++pub const Resource = struct {
++    device_held_bytes: ?u64 = null,
++    device_peak_bytes: ?u64 = null,
++    process_rss_bytes: ?u64 = null,
++    memory_floor_bytes: ?u64 = null,
++    memory_headroom_bytes: ?u64 = null,
++    sampled_at_ns: u64 = 0,
++    allocation_failures_total: ?u64 = null,
++    admission_failures_total: ?u64 = null,
++};
++
++pub const Graph = struct {
++    windows_total: u64 = 0,
++    rows_total: u64 = 0,
++    padded_rows_total: u64 = 0,
++    builds_total: u64 = 0,
++    captures_total: u64 = 0,
++    replays_total: u64 = 0,
++    eager_total: u64 = 0,
++    evicted_total: u64 = 0,
++    dropped_total: u64 = 0,
++    floor_total: u64 = 0,
++    prep_ns: u64 = 0,
++    stage_ns: u64 = 0,
++    launch_ns: u64 = 0,
++    failed: bool = false,
++};
++
++pub const Engram = struct {
++    hits_total: u64 = 0,
++    misses_total: u64 = 0,
++    issued_total: u64 = 0,
++    reads_total: u64 = 0,
++    read_bytes_total: u64 = 0,
++    rounds_total: u64 = 0,
++    warm_jobs_total: u64 = 0,
++    syncs_total: u64 = 0,
++    failures_total: u64 = 0,
++    wait_ns: u64 = 0,
++};
++
++pub const Transport = struct {
++    waits_total: u64 = 0,
++    errors_total: u64 = 0,
++    wait_ns: u64 = 0,
++    wait_seconds: Histogram = .{},
++};
++
++pub const Startup = struct { weights_ns: u64 = 0, buffers_ns: u64 = 0, sessions_ns: u64 = 0, total_ns: u64 = 0 };
++
++pub const Snapshot = struct {
++    rank: u32 = 0,
++    world: u32 = 1,
++    sampled_at_ns: u64 = 0,
++    last_work_ns: u64 = 0,
++    /// Worker process identity; the head already owns the server ledger's start timestamp.
++    started_at_ns: u64 = 0,
++    phase: Phase = .idle,
++    features: Features = @splat(.unsupported),
++    sessions: ?Session = null,
++    spill: ?Spill = null,
++    resource: ?Resource = null,
++    graph: ?Graph = null,
++    engram: ?Engram = null,
++    transport: ?Transport = null,
++    startup: ?Startup = null,
++};
++
++/// Invoked by the producer thread only, before immutable Status publication.
++pub const Source = struct { ctx: *anyopaque, read: *const fn (*anyopaque) Snapshot };
++
++/// A short CPU copy lock. No pointer in a Snapshot refers to mutable producer storage.
++pub const Cell = struct {
++    io: std.Io,
++    mutex: std.Io.Mutex = .init,
++    value: Snapshot = .{},
++
++    pub fn init(io: std.Io) Cell {
++        return .{ .io = io };
++    }
++
++    pub fn publish(c: *Cell, value: Snapshot) void {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        c.value = value;
++    }
++
++    pub fn read(c: *Cell) Snapshot {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        return c.value;
++    }
++
++    pub fn source(c: *Cell) Source {
++        return .{ .ctx = c, .read = readSource };
++    }
++
++    fn readSource(ctx: *anyopaque) Snapshot {
++        const c: *Cell = @ptrCast(@alignCast(ctx));
++        return c.read();
++    }
++};
++
++test "histogram owns cumulative buckets and merges populations" {
++    var a: Histogram = .{};
++    a.observeNs(0);
++    a.observeNs(1_000_000);
++    a.observeNs(90_000_000_000);
++    var b: Histogram = .{};
++    b.observeNs(250_000);
++    a.merge(&b);
++    try std.testing.expectEqual(@as(u64, 4), a.count);
++    try std.testing.expectEqual(@as(u64, 1), a.buckets[0]);
++    try std.testing.expectEqual(@as(u64, 2), a.buckets[1]);
++    try std.testing.expectEqual(@as(u64, 3), a.buckets[3]);
++    try std.testing.expectEqual(@as(u64, 3), a.buckets[Histogram.bounds_ns.len - 1]);
++    try std.testing.expectEqual(@as(u64, 90_001_250_000), a.sum_ns);
++}
++
++test "cell publishes independent snapshots and preserves unavailable values" {
++    var cell = Cell.init(std.testing.io);
++    const source = cell.source();
++    cell.publish(.{ .rank = 1, .sessions = .{ .ram_entries = 7 } });
++    const first = source.read(source.ctx);
++    cell.publish(.{ .rank = 1, .spill = .{ .entries = 9 } });
++    const second = cell.read();
++    try std.testing.expectEqual(@as(u64, 7), first.sessions.?.ram_entries);
++    try std.testing.expect(second.sessions == null);
++    try std.testing.expectEqual(@as(u64, 9), second.spill.?.entries);
++}
+diff --git a/zig/src/core/telemetry_prom.zig b/zig/src/core/telemetry_prom.zig
+new file mode 100644
+index 00000000..d73f3713
+--- /dev/null
++++ b/zig/src/core/telemetry_prom.zig
+@@ -0,0 +1,208 @@
++//! Prometheus text from an immutable CPU value. No producer callback, GPU, filesystem or RPC is reachable here.
++const std = @import("std");
++const t = @import("telemetry.zig");
++const Writer = std.Io.Writer;
++pub const Label = struct { name: []const u8, value: []const u8 };
++const prefix = "tensorfold:";
++
++pub fn write(w: *Writer, s: *const t.Snapshot) !void {
++    var rank_buf: [12]u8 = undefined;
++    var world_buf: [12]u8 = undefined;
++    const rank = try std.fmt.bufPrint(&rank_buf, "{d}", .{s.rank});
++    const world = try std.fmt.bufPrint(&world_buf, "{d}", .{s.world});
++    const labels = [_]Label{.{ .name = "rank", .value = rank }};
++    try metric(w, "rank_info", "gauge", "Physical rank and TP world identity; always 1.", 1, &.{
++        .{ .name = "rank", .value = rank }, .{ .name = "world", .value = world },
++    });
++    if (s.rank > 0 and s.started_at_ns != 0)
++        try metric(w, "process_start_time_seconds", "gauge", "Unix time this worker process started.", seconds(s.started_at_ns), &labels);
++    try metric(w, "telemetry_snapshot_timestamp_seconds", "gauge", "Unix time of the producer snapshot, not the scrape.", seconds(s.sampled_at_ns), &labels);
++    try metric(w, "telemetry_last_work_timestamp_seconds", "gauge", "Unix time of the last observed producer work progress; zero means no work completed yet.", seconds(s.last_work_ns), &labels);
++    try metric(w, "telemetry_phase_info", "gauge", "Producer phase; unchanged idle work counters are not a stall.", 1, &.{
++        .{ .name = "rank", .value = rank }, .{ .name = "phase", .value = @tagName(s.phase) },
++    });
++    try family(w, "telemetry_feature_info", "gauge", "Bounded producer feature availability, not inferred zero work.");
++    for (std.enums.values(t.Feature)) |feature| try sample(w, "telemetry_feature_info", 1, &.{
++        .{ .name = "rank", .value = rank }, .{ .name = "feature", .value = @tagName(feature) },
++        .{ .name = "state", .value = @tagName(s.features[@intFromEnum(feature)]) },
++    });
++    if (s.sessions) |x| {
++        try metric(w, "session_ram_entries", "gauge", "RAM-resident retained session entries; disk-only entries excluded.", x.ram_entries, &labels);
++        try metric(w, "session_bounded_bytes", "gauge", "Retained bounded snapshots; excludes KV pool pages.", x.ram_bounded_bytes, &labels);
++        try metric(w, "session_kv_bytes", "gauge", "Physical KV pages held only by session entries on this rank.", x.ram_kv_bytes, &labels);
++        try family(w, "session_resumes_total", "counter", "Successful logical session resumes after all restore steps, by tier.");
++        try sample(w, "session_resumes_total", x.resumes_ram_total, &.{ .{ .name = "rank", .value = rank }, .{ .name = "tier", .value = "ram" } });
++        try sample(w, "session_resumes_total", x.resumes_nvme_total, &.{ .{ .name = "rank", .value = rank }, .{ .name = "tier", .value = "nvme" } });
++        try metric(w, "session_evictions_total", "counter", "Retained RAM entries evicted from residency.", x.evictions_total, &labels);
++        try metric(w, "session_drops_total", "counter", "Retained entries dropped rather than parked.", x.drops_total, &labels);
++        try metric(w, "session_covered_drops_total", "counter", "Dropped entries already covered by a newer retained file.", x.covered_drops_total, &labels);
++    }
++    if (s.spill) |x| {
++        const names = .{
++            .{ "budget_bytes", "Configured session-tier budget; split mode uses logical charges." },
++            .{ "charged_bytes", "Budget-accounted bytes; not physical file size." },
++            .{ "stored_bytes", "Physical bytes of live indexed session files." },
++            .{ "entries", "Live indexed session files, including delta bases." },
++            .{ "restores_active", "Logical restore operations currently in progress." },
++            .{ "writes_pending", "Queued or executing session writes not yet settled." },
++        };
++        inline for (names) |row| try metric(w, "spill_" ++ row[0], "gauge", row[1], @field(x, row[0]), &labels);
++        const counters = .{
++            .{ "written_total", "Successfully committed physical session writes." },
++            .{ "written_bytes_total", "Physical bytes of successfully committed writes." },
++            .{ "loaded_total", "Successful logical disk resumes, once per whole restore, not delta file." },
++            .{ "loaded_tokens_total", "Logical prompt tokens restored successfully, once per resume." },
++            .{ "loaded_bytes_total", "Actual completed disk read I/O bytes, including failed restore attempts." },
++            .{ "write_failed_total", "Failed physical session write operations." },
++            .{ "crc_failed_total", "Session reads rejected for checksum mismatch." },
++            .{ "load_failed_total", "Session restore read, format or load failures other than checksum failures." },
++            .{ "load_unfit_total", "Session restores rejected as unable to fit; capacity wait polls are excluded." },
++        };
++        inline for (counters) |row| try metric(w, "spill_" ++ row[0], "counter", row[1], @field(x, row[0]), &labels);
++        if (x.disk_free_bytes) |free| {
++            try metric(w, "spill_disk_free_bytes", "gauge", "Cached filesystem bytes available to this session tier.", free, &labels);
++            try metric(w, "spill_disk_free_sample_timestamp_seconds", "gauge", "Unix time of the filesystem free-space sample.", seconds(x.disk_free_sampled_at_ns), &labels);
++        }
++        try family(w, "spill_recovery_total", "counter", "Restart recovery file outcomes.");
++        inline for (.{ "recovered", "rejected", "invalid" }) |outcome| try sample(w, "spill_recovery_total", @field(x, "recovery_" ++ outcome ++ "_total"), &.{
++            .{ .name = "rank", .value = rank }, .{ .name = "outcome", .value = outcome },
++        });
++        try histogram(w, "spill_restore_seconds", "Completed physical restore attempts, including failures; excludes queue time.", &x.restore_seconds, &labels);
++        try histogram(w, "spill_write_seconds", "Completed write attempts, including failures; excludes queue time.", &x.write_seconds, &labels);
++    }
++    if (s.resource) |x| {
++        const names = .{
++            .{ "device_held_bytes", "CPU-accounted device allocations held by this rank." },
++            .{ "device_peak_bytes", "CPU-accounted peak device allocations; scrape never resets it." },
++            .{ "process_rss_bytes", "Cached process resident set size on this rank." },
++            .{ "memory_floor_bytes", "Actual configured allocation or admission free-memory floor." },
++            .{ "memory_headroom_bytes", "Cached actual available memory above the configured floor." },
++        };
++        inline for (names) |row| if (@field(x, row[0])) |n| try metric(w, row[0], "gauge", row[1], n, &labels);
++        if (x.sampled_at_ns != 0)
++            try metric(w, "resource_sample_timestamp_seconds", "gauge", "Unix time of the resource/headroom sample.", seconds(x.sampled_at_ns), &labels);
++        if (x.allocation_failures_total) |n| try metric(w, "allocation_failures_total", "counter", "Observed failed device allocations.", n, &labels);
++        if (x.admission_failures_total) |n| try metric(w, "admission_failures_total", "counter", "Observed memory-floor admission rejections.", n, &labels);
++    }
++    if (s.graph) |x| {
++        inline for (.{ "windows", "rows", "padded_rows", "builds", "captures", "replays", "eager", "evicted", "dropped", "floor" }) |name|
++            try metric(w, "graph_" ++ name ++ "_total", "counter", "Rank-local graph operation bookkeeping.", @field(x, name ++ "_total"), &labels);
++        try metric(w, "graph_failed", "gauge", "Whether the graph producer currently reports failure.", @intFromBool(x.failed), &labels);
++        inline for (.{ "prep", "stage", "launch" }) |name|
++            try metric(w, "graph_" ++ name ++ "_seconds_total", "counter", "Rank-local graph host-operation time.", seconds(@field(x, name ++ "_ns")), &labels);
++    }
++    if (s.engram) |x| {
++        inline for (.{ "hits", "misses", "issued", "reads", "read_bytes", "rounds", "warm_jobs", "syncs", "failures" }) |name|
++            try metric(w, "engram_" ++ name ++ "_total", "counter", "Rank-local Engram row-reader and gate bookkeeping.", @field(x, name ++ "_total"), &labels);
++        try metric(w, "engram_wait_seconds_total", "counter", "Host time waiting for Engram row reads.", seconds(x.wait_ns), &labels);
++    }
++    if (s.transport) |x| {
++        try metric(w, "tp_waits_total", "counter", "Rank-local TP boundary waits, not polling iterations.", x.waits_total, &labels);
++        try metric(w, "tp_errors_total", "counter", "Rank-local TP boundary failures.", x.errors_total, &labels);
++        try metric(w, "tp_wait_seconds_total", "counter", "Host time in rank-local TP boundary waits.", seconds(x.wait_ns), &labels);
++        try histogram(w, "tp_wait_seconds", "Rank-local TP boundary wait durations, including failed operations.", &x.wait_seconds, &labels);
++    }
++    if (s.startup) |x| {
++        try family(w, "startup_seconds", "gauge", "Measured startup phase durations on this rank.");
++        inline for (.{ "weights", "buffers", "sessions", "total" }) |phase| try sample(w, "startup_seconds", seconds(@field(x, phase ++ "_ns")), &.{
++            .{ .name = "rank", .value = rank }, .{ .name = "phase", .value = phase },
++        });
++    }
++}
++
++/// Name is unprefixed; labels are bounded internal identities. Histogram owns cumulative buckets.
++pub fn histogram(w: *Writer, name: []const u8, help: []const u8, h: *const t.Histogram, labels: []const Label) !void {
++    try family(w, name, "histogram", help);
++    try histogramSamples(w, name, h, labels);
++}
++
++/// Histogram samples after the family's HELP/TYPE, for a second kind sharing one family metadata block.
++pub fn histogramSamples(w: *Writer, name: []const u8, h: *const t.Histogram, labels: []const Label) !void {
++    for (t.Histogram.bounds_ns, h.buckets) |bound, n| {
++        try w.print("{s}{s}_bucket", .{ prefix, name });
++        try labelSet(w, labels, seconds(bound));
++        try w.print(" {d}\n", .{n});
++    }
++    try w.print("{s}{s}_bucket", .{ prefix, name });
++    try labelSet(w, labels, null);
++    try w.print(" {d}\n{s}{s}_sum", .{ h.count, prefix, name });
++    try labelsOnly(w, labels);
++    try w.print(" {d}\n{s}{s}_count", .{ seconds(h.sum_ns), prefix, name });
++    try labelsOnly(w, labels);
++    try w.print(" {d}\n", .{h.count});
++}
++
++pub fn family(w: *Writer, name: []const u8, kind: []const u8, help: []const u8) !void {
++    try w.print("# HELP {s}{s} {s}\n# TYPE {s}{s} {s}\n", .{ prefix, name, help, prefix, name, kind });
++}
++
++pub fn sample(w: *Writer, name: []const u8, value: anytype, labels: []const Label) !void {
++    try w.print("{s}{s}", .{ prefix, name });
++    try labelsOnly(w, labels);
++    try w.print(" {d}\n", .{value});
++}
++
++pub fn metric(w: *Writer, name: []const u8, kind: []const u8, help: []const u8, value: anytype, labels: []const Label) !void {
++    try family(w, name, kind, help);
++    try sample(w, name, value, labels);
++}
++
++fn seconds(ns: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1e9;
++}
++
++fn labelsOnly(w: *Writer, labels: []const Label) !void {
++    if (labels.len == 0) return;
++    try w.writeByte('{');
++    try labelItems(w, labels);
++    try w.writeByte('}');
++}
++
++fn labelSet(w: *Writer, labels: []const Label, bound: ?f64) !void {
++    try w.writeByte('{');
++    try labelItems(w, labels);
++    if (labels.len > 0) try w.writeByte(',');
++    if (bound) |b| try w.print("le=\"{d}\"}}", .{b}) else try w.writeAll("le=\"+Inf\"}");
++}
++
++fn labelItems(w: *Writer, labels: []const Label) !void {
++    for (labels, 0..) |label, i| {
++        if (i > 0) try w.writeByte(',');
++        try w.print("{s}=\"", .{label.name});
++        for (label.value) |c| switch (c) {
++            '\\' => try w.writeAll("\\\\"),
++            '"' => try w.writeAll("\\\""),
++            '\n' => try w.writeAll("\\n"),
++            else => try w.writeByte(c),
++        };
++        try w.writeByte('"');
++    }
++}
++
++test "serializer preserves absent groups, rank scope and histogram population" {
++    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out.deinit();
++    var snap: t.Snapshot = .{ .rank = 1, .world = 2, .sampled_at_ns = 2_000_000_000, .spill = .{} };
++    snap.spill.?.restore_seconds.observeNs(0);
++    snap.spill.?.restore_seconds.observeNs(90_000_000_000);
++    try write(&out.writer, &snap);
++    const text = out.written();
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:telemetry_last_work_timestamp_seconds{rank=\"1\"} 0\n") != null);
++    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "# TYPE tensorfold:telemetry_feature_info gauge"));
++    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "# TYPE tensorfold:spill_recovery_total counter"));
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:session_ram_entries") == null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:spill_restore_seconds_bucket{rank=\"1\",le=\"+Inf\"} 2\n") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:spill_restore_seconds_count{rank=\"1\"} 2\n") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:spill_disk_free_bytes") == null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "kv_pool_capacity_tokens") == null);
++}
++
++test "histogram helper escapes bounded labels without changing count" {
++    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out.deinit();
++    var h: t.Histogram = .{};
++    h.observeNs(250_000);
++    try histogram(&out.writer, "fixture_seconds", "Fixture duration.", &h, &.{.{ .name = "kind", .value = "a\"b\\c\nd" }});
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "kind=\"a\\\"b\\\\c\\nd\"") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "le=\"+Inf\"} 1\n") != null);
++}
+diff --git a/zig/src/core/media_telemetry.zig b/zig/src/core/media_telemetry.zig
+new file mode 100644
+index 00000000..6818722b
+--- /dev/null
++++ b/zig/src/core/media_telemetry.zig
+@@ -0,0 +1,200 @@
++//! CPU-only vision bridge bookkeeping. Sidecar transport never runs on a scrape thread.
++const std = @import("std");
++const telemetry = @import("telemetry.zig");
++const prom = @import("telemetry_prom.zig");
++
++pub const Kind = enum { image, video };
++pub const Outcome = enum { ok, limits, rejected, transport, protocol, internal };
++const kinds = std.enums.values(Kind).len;
++const outcomes = std.enums.values(Outcome).len;
++
++pub const Operation = struct {
++    active: u64 = 0,
++    requests: [outcomes]u64 = @splat(0),
++    images_total: u64 = 0,
++    frames_total: u64 = 0,
++    rows_total: u64 = 0,
++    preparation_ns: u64 = 0,
++    rpc_ns: u64 = 0,
++    prepare_seconds: telemetry.Histogram = .{},
++    rpc_seconds: telemetry.Histogram = .{},
++
++    pub fn failures(o: *const Operation) u64 {
++        var total: u64 = 0;
++        for (o.requests, 0..) |count, i| if (i != @intFromEnum(Outcome.ok)) {
++            total +|= count;
++        };
++        return total;
++    }
++};
++
++pub const Snapshot = struct {
++    sampled_at_ns: u64 = 0,
++    last_work_ns: u64 = 0,
++    image: Operation = .{},
++    video: Operation = .{},
++
++    pub fn operation(s: *const Snapshot, kind: Kind) Operation {
++        return switch (kind) {
++            .image => s.image,
++            .video => s.video,
++        };
++    }
++};
++
++const State = struct {
++    mutex: std.Io.Mutex = .init,
++    value: Snapshot = .{},
++};
++
++var state: State = .{};
++
++fn monotonicNs(io: std.Io) u64 {
++    return @intCast(@max(0, std.Io.Clock.awake.now(io).toNanoseconds()));
++}
++
++fn wallNs(io: std.Io) u64 {
++    return @intCast(@max(0, std.Io.Clock.real.now(io).toNanoseconds()));
++}
++
++pub const Guard = struct {
++    io: std.Io,
++    kind: Kind,
++    started_ns: u64,
++    rpc_started_ns: ?u64 = null,
++    ended: bool = false,
++};
++
++/// A bridge attempt that reached the sidecar boundary. Call `end` on every path.
++pub fn begin(io: std.Io, kind: Kind) Guard {
++    state.mutex.lockUncancelable(io);
++    defer state.mutex.unlock(io);
++    switch (kind) {
++        .image => state.value.image.active += 1,
++        .video => state.value.video.active += 1,
++    }
++    return .{ .io = io, .kind = kind, .started_ns = monotonicNs(io) };
++}
++
++/// Marks the start of socket I/O; work before it is preparation. Repeated calls keep the first boundary.
++pub fn markRpc(g: *Guard) void {
++    if (g.ended or g.rpc_started_ns != null) return;
++    g.rpc_started_ns = monotonicNs(g.io);
++}
++
++pub fn end(g: *Guard, outcome: Outcome, images: u64, frames: u64, rows: u64) void {
++    if (g.ended) return;
++    g.ended = true;
++    const finished = monotonicNs(g.io);
++    const rpc_started = g.rpc_started_ns orelse finished;
++    const prepare_ns = rpc_started -| g.started_ns;
++    const rpc_ns = finished -| rpc_started;
++    const wall = wallNs(g.io);
++    state.mutex.lockUncancelable(g.io);
++    defer state.mutex.unlock(g.io);
++    const operation = switch (g.kind) {
++        .image => &state.value.image,
++        .video => &state.value.video,
++    };
++    operation.active -|= 1;
++    operation.requests[@intFromEnum(outcome)] +|= 1;
++    operation.images_total +|= images;
++    operation.frames_total +|= frames;
++    operation.rows_total +|= rows;
++    operation.preparation_ns +|= prepare_ns;
++    operation.rpc_ns +|= rpc_ns;
++    operation.prepare_seconds.observeNs(prepare_ns);
++    operation.rpc_seconds.observeNs(rpc_ns);
++    state.value.last_work_ns = wall;
++}
++
++pub fn snapshot(io: std.Io) Snapshot {
++    state.mutex.lockUncancelable(io);
++    defer state.mutex.unlock(io);
++    var out = state.value;
++    out.sampled_at_ns = wallNs(io);
++    return out;
++}
++
++/// Head-only bridge families. Disabled means no sidecar is configured: no synthetic zero request series.
++pub fn render(w: *std.Io.Writer, io: std.Io, enabled: bool) !void {
++    if (!enabled) return;
++    const s = snapshot(io);
++    try prom.family(w, "vision_bridge_requests_total", "counter", "Native vision bridge operations by kind and bounded terminal outcome.");
++    for (std.enums.values(Kind)) |kind| {
++        const op = s.operation(kind);
++        for (std.enums.values(Outcome)) |outcome| try prom.sample(w, "vision_bridge_requests_total", op.requests[@intFromEnum(outcome)], &.{
++            .{ .name = "kind", .value = @tagName(kind) }, .{ .name = "outcome", .value = @tagName(outcome) },
++        });
++    }
++    try prom.family(w, "vision_bridge_active", "gauge", "Native bridge operations in flight, by kind.");
++    for (std.enums.values(Kind)) |kind| {
++        try prom.sample(w, "vision_bridge_active", s.operation(kind).active, &.{.{ .name = "kind", .value = @tagName(kind) }});
++    }
++    try prom.family(w, "vision_bridge_failures_total", "counter", "Native bridge operations with a non-ok terminal outcome, by kind.");
++    for (std.enums.values(Kind)) |kind| {
++        try prom.sample(w, "vision_bridge_failures_total", s.operation(kind).failures(), &.{.{ .name = "kind", .value = @tagName(kind) }});
++    }
++    try prom.family(w, "vision_bridge_images_total", "counter", "Images successfully prepared by the native vision bridge; not model requests.");
++    try prom.sample(w, "vision_bridge_images_total", s.image.images_total, &.{});
++    try prom.family(w, "vision_bridge_frames_total", "counter", "Video frames successfully decoded for the native bridge; not encoder requests.");
++    try prom.sample(w, "vision_bridge_frames_total", s.video.frames_total, &.{});
++    try prom.family(w, "vision_bridge_rows_total", "counter", "Embedding rows successfully received by the native bridge.");
++    try prom.sample(w, "vision_bridge_rows_total", s.image.rows_total, &.{});
++    try prom.family(w, "vision_bridge_preparation_seconds_total", "counter", "Host seconds building bridge payloads and converting results, by kind.");
++    try prom.family(w, "vision_bridge_rpc_seconds_total", "counter", "Host seconds inside native sidecar socket exchange, by kind.");
++    for (std.enums.values(Kind)) |kind| {
++        const op = s.operation(kind);
++        const labels = [_]prom.Label{.{ .name = "kind", .value = @tagName(kind) }};
++        try prom.sample(w, "vision_bridge_preparation_seconds_total", @as(f64, @floatFromInt(op.preparation_ns)) / 1e9, &labels);
++        try prom.sample(w, "vision_bridge_rpc_seconds_total", @as(f64, @floatFromInt(op.rpc_ns)) / 1e9, &labels);
++    }
++    try prom.family(w, "vision_bridge_prepare_seconds", "histogram", "Native bridge host preparation durations, including failures.");
++    for (std.enums.values(Kind)) |kind| {
++        try prom.histogramSamples(w, "vision_bridge_prepare_seconds", &s.operation(kind).prepare_seconds, &.{.{ .name = "kind", .value = @tagName(kind) }});
++    }
++    try prom.family(w, "vision_bridge_rpc_seconds", "histogram", "Native bridge sidecar RPC durations, including failures.");
++    for (std.enums.values(Kind)) |kind| {
++        try prom.histogramSamples(w, "vision_bridge_rpc_seconds", &s.operation(kind).rpc_seconds, &.{.{ .name = "kind", .value = @tagName(kind) }});
++    }
++    try prom.metric(w, "vision_bridge_snapshot_timestamp_seconds", "gauge", "Unix time of the bridge CPU snapshot.", @as(f64, @floatFromInt(s.sampled_at_ns)) / 1e9, &.{});
++    if (s.last_work_ns != 0)
++        try prom.metric(w, "vision_bridge_last_work_timestamp_seconds", "gauge", "Unix time of the last completed bridge operation.", @as(f64, @floatFromInt(s.last_work_ns)) / 1e9, &.{});
++}
++
++test "bridge counters conserve outcomes and preserve active zero" {
++    const io = std.testing.io;
++    var before_snapshot = snapshot(io);
++    const before = before_snapshot.image;
++    var first = begin(io, .image);
++    markRpc(&first);
++    end(&first, .ok, 1, 0, 3);
++    var second = begin(io, .image);
++    markRpc(&second);
++    end(&second, .transport, 0, 0, 0);
++    end(&second, .ok, 99, 99, 99);
++    before_snapshot = @This().snapshot(io);
++    try std.testing.expectEqual(before.active, before_snapshot.image.active);
++    try std.testing.expectEqual(before.requests[@intFromEnum(Outcome.ok)] + 1, before_snapshot.image.requests[@intFromEnum(Outcome.ok)]);
++    try std.testing.expectEqual(before.requests[@intFromEnum(Outcome.transport)] + 1, before_snapshot.image.requests[@intFromEnum(Outcome.transport)]);
++    try std.testing.expectEqual(before.images_total + 1, before_snapshot.image.images_total);
++    try std.testing.expectEqual(before.rows_total + 3, before_snapshot.image.rows_total);
++    try std.testing.expectEqual(before.prepare_seconds.count + 2, before_snapshot.image.prepare_seconds.count);
++    try std.testing.expectEqual(before.rpc_seconds.count + 2, before_snapshot.image.rpc_seconds.count);
++}
++
++test "disabled bridge omits synthetic families and enabled serializer has consistent histogram counts" {
++    const io = std.testing.io;
++    var off: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer off.deinit();
++    try render(&off.writer, io, false);
++    try std.testing.expectEqual(@as(usize, 0), off.written().len);
++    var on: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer on.deinit();
++    try render(&on.writer, io, true);
++    const text = on.written();
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:vision_bridge_requests_total{kind=\"image\",outcome=\"ok\"}") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "tensorfold:vision_bridge_requests_total{kind=\"video\",outcome=\"protocol\"}") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "le=\"+Inf\"") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "vision_bridge_prepare_seconds_sum{kind=\"image\"}") != null);
++}
+diff --git a/zig/src/core/request_telemetry.zig b/zig/src/core/request_telemetry.zig
+new file mode 100644
+index 00000000..abd33379
+--- /dev/null
++++ b/zig/src/core/request_telemetry.zig
+@@ -0,0 +1,132 @@
++//! Request-owned observations; no allocation or process-wide lock on token availability.
++const std = @import("std");
++const Histogram = @import("telemetry.zig").Histogram;
++
++pub const Phase = enum { queue, prefill, restore, decode };
++pub const Source = enum { engine_cancel, shutdown, backend_error };
++pub const Outcome = enum { stop, length, cancelled, @"error" };
++pub const outcomes = std.enums.values(Outcome).len;
++pub const phases = std.enums.values(Phase).len;
++pub const cancel_sources = 2;
++
++pub const Snapshot = struct {
++    submitted_ns: i96 = 0,
++    admitted_ns: ?i96 = null,
++    prefill_done_ns: ?i96 = null,
++    first_available_ns: ?i96 = null,
++    last_available_ns: ?i96 = null,
++    available_tokens: u64 = 0,
++    inter_token_latency: Histogram = .{},
++    terminal_phase: Phase = .queue,
++    terminal_source: Source = .engine_cancel,
++    token_sha256: [64]u8 = undefined,
++};
++
++pub const State = struct {
++    submitted_ns: i96 = 0,
++    admitted_ns: ?i96 = null,
++    prefill_done_ns: ?i96 = null,
++    first_available_ns: ?i96 = null,
++    last_available_ns: ?i96 = null,
++    available_tokens: u64 = 0,
++    inter_token_latency: Histogram = .{},
++    terminal_phase: ?Phase = null,
++    terminal_source: Source = .engine_cancel,
++    terminal: bool = false,
++    hashed_tokens: usize = 0,
++    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
++
++    /// n tokens in one callback have n-1 zero gaps, even in the first burst. TTFT is not an ITL.
++    pub fn available(s: *State, now: i96, n: usize) void {
++        if (n == 0) return;
++        if (s.last_available_ns) |last| s.inter_token_latency.observeNs(@intCast(@max(0, now - last)));
++        if (n > 1) {
++            const gaps: u64 = @intCast(n - 1);
++            s.inter_token_latency.count += gaps;
++            for (&s.inter_token_latency.buckets) |*bucket| bucket.* += gaps;
++        }
++        if (s.first_available_ns == null) s.first_available_ns = now;
++        s.last_available_ns = now;
++        s.available_tokens += n;
++    }
++
++    /// Hash the committed sequence exactly once, including a suffix not sent before cancellation.
++    pub fn committed(s: *State, ids: []const u32) void {
++        std.debug.assert(ids.len >= s.hashed_tokens);
++        for (ids[s.hashed_tokens..]) |id| {
++            var bytes: [4]u8 = undefined;
++            std.mem.writeInt(u32, &bytes, id, .little);
++            s.hash.update(&bytes);
++        }
++        s.hashed_tokens = ids.len;
++    }
++
++    pub fn mark(s: *State, phase: Phase, source: Source) void {
++        if (s.terminal_phase != null) return;
++        s.terminal_phase = phase;
++        s.terminal_source = source;
++    }
++
++    /// Only the first actual terminal transition owns the ledger increment and finished event.
++    pub fn finish(s: *State) bool {
++        if (s.terminal) return false;
++        s.terminal = true;
++        return true;
++    }
++
++    pub fn snapshot(s: *const State, phase: Phase) Snapshot {
++        var hash = s.hash;
++        var digest: [32]u8 = undefined;
++        hash.final(&digest);
++        return .{
++            .submitted_ns = s.submitted_ns,
++            .admitted_ns = s.admitted_ns,
++            .prefill_done_ns = s.prefill_done_ns,
++            .first_available_ns = s.first_available_ns,
++            .last_available_ns = s.last_available_ns,
++            .available_tokens = s.available_tokens,
++            .inter_token_latency = s.inter_token_latency,
++            .terminal_phase = s.terminal_phase orelse phase,
++            .terminal_source = s.terminal_source,
++            .token_sha256 = std.fmt.bytesToHex(digest, .lower),
++        };
++    }
++};
++
++test "availability counts every committed gap, first burst zero gaps included" {
++    var s: State = .{};
++    s.available(0, 3);
++    s.available(50_000_000, 2);
++    s.available(90_000_000, 0);
++    try std.testing.expectEqual(@as(u64, 5), s.available_tokens);
++    try std.testing.expectEqual(@as(u64, 4), s.inter_token_latency.count);
++    try std.testing.expectEqual(@as(u64, 50_000_000), s.inter_token_latency.sum_ns);
++    try std.testing.expectEqual(@as(u64, 3), s.inter_token_latency.buckets[0]);
++    try std.testing.expectEqual(@as(?i96, 0), s.first_available_ns);
++    try std.testing.expectEqual(@as(?i96, 50_000_000), s.last_available_ns);
++}
++
++test "terminal latch and cancellation producer classification are first-transition only" {
++    for (std.enums.values(Phase)) |phase| {
++        var s: State = .{};
++        s.mark(phase, .engine_cancel);
++        s.mark(.decode, .shutdown);
++        try std.testing.expect(s.finish());
++        try std.testing.expect(!s.finish());
++        const snap = s.snapshot(.queue);
++        try std.testing.expectEqual(phase, snap.terminal_phase);
++        try std.testing.expectEqual(Source.engine_cancel, snap.terminal_source);
++    }
++}
++
++test "token receipt hashes all committed u32 little-endian IDs once including unsent suffix" {
++    var s: State = .{};
++    s.committed(&.{0x03020100});
++    s.committed(&.{0x03020100});
++    s.committed(&.{ 0x03020100, 0x07060504 });
++    const snap = s.snapshot(.decode);
++    // SHA256 of the eight bytes 00 01 02 03 04 05 06 07.
++    try std.testing.expectEqualStrings("8a851ff82ee7048ad09ec3847f1ddf44944104d2cbd17ef4e3db22c6785a0d45", &snap.token_sha256);
++    const empty = (State{}).snapshot(.queue);
++    try std.testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", &empty.token_sha256);
++}
+diff --git a/zig/src/core/lanes/spec_metrics.zig b/zig/src/core/lanes/spec_metrics.zig
+new file mode 100644
+index 00000000..2e5335e5
+--- /dev/null
++++ b/zig/src/core/lanes/spec_metrics.zig
+@@ -0,0 +1,138 @@
++//! Request-owned speculation populations. Production, successful verification and committed paths are separate.
++const std = @import("std");
++
++pub const Source = enum { dspark, copy };
++// Covers the engine's 128-row pricing windows, including Hybrid Spark's 64-row copy windows.
++// A larger configuration retains totals but explicitly withdraws position support, never truncates the population.
++pub const max_positions = 128;
++pub const bucket_bounds = [_]u64{ 0, 1, 2, 3, 4, 5, 8, 12, 16, 24, 32, 48, 64, 96, 128 };
++
++/// Disjoint integer buckets; exporters accumulate them and append the final unbounded bucket.
++pub const Distribution = struct {
++    buckets: [bucket_bounds.len + 1]u64 = @splat(0),
++    count: u64 = 0,
++    sum: u64 = 0,
++
++    pub fn observe(d: *Distribution, value: u64) void {
++        var bucket: usize = 0;
++        while (bucket < bucket_bounds.len and value > bucket_bounds[bucket]) : (bucket += 1) {}
++        d.buckets[bucket] += 1;
++        d.count += 1;
++        d.sum += value;
++    }
++
++    pub fn merge(d: *Distribution, other: *const Distribution) void {
++        for (&d.buckets, other.buckets) |*to, from| to.* += from;
++        d.count += other.count;
++        d.sum += other.sum;
++    }
++};
++
++pub const SourceStats = struct {
++    active: bool = false,
++    positions_supported: bool = true,
++    depth_limit: u32 = 0,
++    proposed: u64 = 0,
++    verified: u64 = 0,
++    accepted: u64 = 0,
++    position_verified: [max_positions]u64 = @splat(0),
++    position_accepted: [max_positions]u64 = @splat(0),
++    /// Maximum actual chain depth in each successful window containing this source (siblings share positions).
++    depth: Distribution = .{},
++
++    fn bound(s: *SourceStats, limit: u32) void {
++        s.active = true;
++        s.depth_limit = @max(s.depth_limit, limit);
++        if (s.depth_limit > max_positions) s.positions_supported = false;
++    }
++
++    fn merge(s: *SourceStats, other: *const SourceStats) void {
++        s.active = s.active or other.active;
++        s.positions_supported = s.positions_supported and other.positions_supported;
++        s.depth_limit = @max(s.depth_limit, other.depth_limit);
++        s.proposed += other.proposed;
++        s.verified += other.verified;
++        s.accepted += other.accepted;
++        for (&s.position_verified, other.position_verified) |*to, from| to.* += from;
++        for (&s.position_accepted, other.position_accepted) |*to, from| to.* += from;
++        s.depth.merge(&other.depth);
++    }
++};
++
++/// Row provenance travels with the actual window through trimming and backend completion.
++/// Row zero is the pending token, never a draft. Unknown model heads and grammar/hint rows remain unattributed.
++pub const Provenance = struct {
++    source: ?Source = null,
++    copy_from: usize = 0,
++    end: usize = 0,
++
++    pub fn at(p: Provenance, row: usize) ?Source {
++        if (row == 0 or row >= p.end) return null;
++        if (p.copy_from > 0 and row >= p.copy_from) return .copy;
++        return p.source;
++    }
++};
++
++pub const Stats = struct {
++    sources: [2]SourceStats = @splat(.{}),
++    /// Actual committed tokens, bonus included, per concluded verification window (zero on an abandoned commit).
++    tokens_per_round: Distribution = .{},
++    /// Physical successful verify rows, pending row and rejected sibling rows included, per stream window.
++    verify_rows: Distribution = .{},
++
++    pub fn enable(s: *Stats, source: Source, limit: u32) void {
++        s.sources[@intFromEnum(source)].bound(limit);
++    }
++
++    pub fn propose(s: *Stats, source: Source, count: usize) void {
++        if (count == 0) return;
++        const out = &s.sources[@intFromEnum(source)];
++        out.active = true;
++        out.proposed += count;
++    }
++
++    /// Only call after a successful target verification, even when its result will not be committed.
++    pub fn verify(s: *Stats, provenance: Provenance, positions: []const u64) void {
++        s.verify_rows.observe(positions.len);
++        if (positions.len == 0) return;
++        var deepest: [2]u32 = @splat(0);
++        for (positions[1..], 1..) |position, row| {
++            const source = provenance.at(row) orelse continue;
++            const depth: u32 = @intCast(position - positions[0]);
++            std.debug.assert(depth > 0);
++            const index = @intFromEnum(source);
++            const out = &s.sources[index];
++            out.bound(depth);
++            out.verified += 1;
++            if (out.positions_supported) out.position_verified[depth - 1] += 1;
++            deepest[index] = @max(deepest[index], depth);
++        }
++        for (&s.sources, deepest) |*out, depth| if (depth > 0) {
++            out.depth.observe(depth);
++        };
++    }
++
++    /// `path` is the accepted row path after forced-close cuts; only its committed draft prefix counts.
++    pub fn commit(s: *Stats, provenance: Provenance, positions: []const u64, path: []const u32, landed: usize) void {
++        s.tokens_per_round.observe(landed);
++        if (path.len == 0 or positions.len == 0) return;
++        const accepted = @min(landed, path.len - 1);
++        for (path[1 .. 1 + accepted]) |row| {
++            const source = provenance.at(row) orelse continue;
++            const out = &s.sources[@intFromEnum(source)];
++            const depth: usize = @intCast(positions[row] - positions[0]);
++            out.accepted += 1;
++            if (out.positions_supported) out.position_accepted[depth - 1] += 1;
++        }
++    }
++
++    pub fn merge(s: *Stats, other: *const Stats) void {
++        for (&s.sources, &other.sources) |*to, *from| to.merge(from);
++        s.tokens_per_round.merge(&other.tokens_per_round);
++        s.verify_rows.merge(&other.verify_rows);
++    }
++};
++
++test {
++    _ = @import("spec_metrics_test.zig");
++}
+diff --git a/zig/src/core/lanes/spec_metrics_test.zig b/zig/src/core/lanes/spec_metrics_test.zig
+new file mode 100644
+index 00000000..cb9e6dcd
+--- /dev/null
++++ b/zig/src/core/lanes/spec_metrics_test.zig
+@@ -0,0 +1,82 @@
++const std = @import("std");
++const t = std.testing;
++const spec = @import("spec_metrics.zig");
++
++test "speculation separates proposed, verified and committed tokens by source and position" {
++    var s: spec.Stats = .{};
++    s.enable(.dspark, 4);
++    s.propose(.dspark, 3);
++    s.propose(.dspark, 0);
++    const positions = [_]u64{ 100, 101, 102, 103 };
++    const prov: spec.Provenance = .{ .source = .dspark, .end = 5 };
++    s.verify(prov, &positions);
++    const d = &s.sources[@intFromEnum(spec.Source.dspark)];
++    try t.expectEqual(@as(u64, 3), d.proposed);
++    try t.expectEqual(@as(u64, 3), d.verified);
++    try t.expectEqual(@as(u64, 0), d.accepted);
++    try t.expectEqual(@as(u64, 1), d.position_verified[0]);
++    try t.expectEqual(@as(u64, 1), d.position_verified[1]);
++    try t.expectEqual(@as(u64, 1), d.position_verified[2]);
++    try t.expectEqual(@as(u64, 1), d.depth.count);
++    try t.expectEqual(@as(u64, 3), d.depth.sum);
++
++    const path = [_]u32{ 0, 1, 2 };
++    s.commit(prov, &positions, &path, 3);
++    try t.expectEqual(@as(u64, 2), d.accepted);
++    try t.expectEqual(@as(u64, 1), d.position_accepted[0]);
++    try t.expectEqual(@as(u64, 1), d.position_accepted[1]);
++    try t.expectEqual(@as(u64, 0), d.position_accepted[2]);
++    try t.expectEqual(@as(u64, 1), s.tokens_per_round.count);
++    try t.expectEqual(@as(u64, 3), s.tokens_per_round.sum);
++    try t.expectEqual(@as(u64, 1), s.verify_rows.count);
++    try t.expectEqual(@as(u64, 4), s.verify_rows.sum);
++}
++
++test "copy drafts and abandoned verification are not mixed with DSpark acceptance" {
++    var s: spec.Stats = .{};
++    s.enable(.copy, 4);
++    const positions = [_]u64{ 10, 11, 12, 13, 14 };
++    const prov: spec.Provenance = .{ .source = .copy, .copy_from = 2, .end = 6 };
++    s.verify(prov, &positions);
++    const copy = &s.sources[@intFromEnum(spec.Source.copy)];
++    try t.expectEqual(@as(u64, 4), copy.verified);
++    try t.expectEqual(@as(u64, 0), copy.accepted);
++    try t.expectEqual(@as(u64, 0), s.sources[@intFromEnum(spec.Source.dspark)].verified);
++    // The target committed no draft row (cancellation/bonus only): accepted must stay zero.
++    const path = [_]u32{0};
++    s.commit(prov, &positions, &path, 1);
++    try t.expectEqual(@as(u64, 0), copy.accepted);
++    try t.expectEqual(@as(u64, 1), s.tokens_per_round.count);
++    // A later successful copy commit counts only its actually verified accepted rows.
++    const accepted = [_]u32{ 0, 1, 2 };
++    s.commit(prov, &positions, &accepted, 3);
++    try t.expectEqual(@as(u64, 2), copy.accepted);
++    try t.expectEqual(@as(u64, 1), copy.position_accepted[0]);
++    try t.expectEqual(@as(u64, 1), copy.position_accepted[1]);
++    try t.expectEqual(@as(u64, 2), s.tokens_per_round.count);
++    try t.expectEqual(@as(u64, 4), s.tokens_per_round.sum);
++}
++
++test "positions past supported maximum withdraw per-position support rather than truncating" {
++    var positions: [spec.max_positions + 2]u64 = undefined;
++    for (&positions, 0..) |*p, i| p.* = i;
++    var s: spec.Stats = .{};
++    s.enable(.dspark, 128);
++    s.verify(.{ .source = .dspark, .end = positions.len + 1 }, &positions);
++    const d = &s.sources[@intFromEnum(spec.Source.dspark)];
++    try t.expect(!d.positions_supported);
++    try t.expectEqual(@as(u32, 129), d.depth_limit);
++    try t.expectEqual(@as(u64, 129), d.verified);
++}
++
++test "unattributed or grammar rows keep the verification population out of source counters" {
++    var s: spec.Stats = .{};
++    const positions = [_]u64{ 0, 1, 2, 3 };
++    const prov: spec.Provenance = .{ .source = null, .end = 2 };
++    s.verify(prov, &positions);
++    try t.expectEqual(@as(u64, 1), s.verify_rows.count);
++    for (s.sources) |source| {
++        try t.expect(!source.active);
++        try t.expectEqual(@as(u64, 0), source.verified);
++    }
++}

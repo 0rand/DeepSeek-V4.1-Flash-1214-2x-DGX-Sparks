@@ -1,0 +1,154 @@
+# Thresholds are example operational policy, not measured GB10 qualification results.
+# Producer freshness/work progress are different: idle/parked/nonpreemptible phases do not trigger active-work alerts.
+groups:
+  - name: tensorfold-availability
+    rules:
+      - alert: TensorFoldEndpointDown
+        expr: up{job=~"tensorfold-api|tensorfold-rank|tensorfold-vision"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'TensorFold {{ $labels.component }} endpoint is unreachable'
+          description: 'Check the owning process, management tunnel/ACL and bearer-file mapping on {{ $labels.node }}. A failed worker must not be replaced by head values.'
+      - alert: TensorFoldRankIdentityMissing
+        expr: up{job=~"tensorfold-api|tensorfold-rank"} == 1 unless on (job, instance) tensorfold:rank_info
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Reachable endpoint has no canonical rank telemetry'
+          description: 'HTTP reachability alone does not establish a loaded model or a valid producer snapshot.'
+      - alert: TensorFoldVisionTelemetryMissing
+        expr: up{job="tensorfold-vision"} == 1 unless on (job, instance) tensorfold:telemetry_feature_info{feature="vision",state="active"}
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Vision endpoint does not advertise an active vision producer'
+      - alert: TensorFoldProducerSnapshotStale
+        expr: |
+          (time() - tensorfold:telemetry_snapshot_timestamp_seconds{job=~"tensorfold-api|tensorfold-rank"} > 30)
+          and on (job, instance, rank) tensorfold:telemetry_phase_info{phase=~"prefill|decode|restore|blocked|draining"}
+          and on (job, instance) (up == 1)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Active rank {{ $labels.rank }} producer snapshot is stale'
+          description: 'The HTTP listener is responding but its engine-owned publication has stopped. Inspect phase before taking action.'
+      - alert: TensorFoldEngineNoProgress
+        expr: |
+          (time() - tensorfold:telemetry_last_work_timestamp_seconds{job=~"tensorfold-api|tensorfold-rank"} > 120)
+          and on (job, instance, rank) tensorfold:telemetry_phase_info{phase=~"prefill|decode|restore|blocked"}
+          and on (job, instance) (up == 1)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Rank {{ $labels.rank }} has active work without progress'
+          description: 'Zero last-work time means no work has completed yet, not a healthy zero. Long declared nonpreemptible phases are excluded.'
+      - alert: TensorFoldEngineFailed
+        expr: tensorfold:telemetry_phase_info{job=~"tensorfold-api|tensorfold-rank",phase="failed"} == 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Rank {{ $labels.rank }} reports a failed engine phase'
+  - name: tensorfold-serving
+    rules:
+      - alert: TensorFoldSustainedQueue
+        expr: tensorfold:requests_queued > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'TensorFold queue has remained nonempty for five minutes'
+          description: 'Inspect requests_waiting_by_reason; capacity waits, restore waits and model failure are not equivalent.'
+      - alert: TensorFoldRequestFailureBurst
+        expr: sum by (cluster, reason) (increase(tensorfold:request_failures_total{job="tensorfold-api"}[5m])) >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'TensorFold request failures: {{ $labels.reason }}'
+      - alert: TensorFoldTerminalErrorFraction
+        expr: |
+          (tensorfold:terminal_error_fraction:ratio5m > 0.1)
+          and on (cluster) (sum by (cluster) (increase(tensorfold:requests_finished_total{job="tensorfold-api"}[5m])) >= 10)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'More than 10% of at least ten completed requests ended in error'
+      - alert: TensorFoldRestoreFallbackBurst
+        expr: increase(tensorfold:restore_fallbacks_total{job="tensorfold-api"}[5m]) >= 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Saved prefixes repeatedly fell back to computed prefill'
+  - name: tensorfold-rank-resources
+    rules:
+      - alert: TensorFoldSpillRestoreFailure
+        expr: |
+          increase(tensorfold:spill_load_failed_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+          or increase(tensorfold:spill_crc_failed_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+          or increase(tensorfold:spill_write_failed_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Rank {{ $labels.rank }} session-tier I/O failed'
+          description: 'Inspect the classified load/CRC/write counters separately; they are not added into a potentially double-counted logical failure total.'
+      - alert: TensorFoldSpillDiskLow
+        expr: |
+          (tensorfold:spill_disk_free_bytes{job=~"tensorfold-api|tensorfold-rank"} < 8589934592)
+          and on (job, instance, rank) (time() - tensorfold:spill_disk_free_sample_timestamp_seconds < 120)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Rank {{ $labels.rank }} session filesystem has less than 8 GiB free'
+          description: 'This is cached actual filesystem free space, not spill budget minus charged bytes.'
+      - alert: TensorFoldSpillDiskSampleStale
+        expr: time() - tensorfold:spill_disk_free_sample_timestamp_seconds{job=~"tensorfold-api|tensorfold-rank"} > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Rank {{ $labels.rank }} filesystem free-space sample is stale'
+      - alert: TensorFoldMemoryAdmissionFailure
+        expr: |
+          increase(tensorfold:allocation_failures_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+          or increase(tensorfold:admission_failures_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Rank {{ $labels.rank }} reported an allocation or admission failure'
+      - alert: TensorFoldTransportFault
+        expr: increase(tensorfold:tp_errors_total{job=~"tensorfold-api|tensorfold-rank"}[5m]) > 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Rank {{ $labels.rank }} reported a TP transport fault'
+  - name: tensorfold-vision
+    rules:
+      - alert: TensorFoldVisionFailureBurst
+        expr: sum by (cluster, node, kind, outcome) (increase(tensorfold:vision_encoder_requests_total{job="tensorfold-vision",outcome=~"decode|timeout|internal"}[5m])) >= 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Vision {{ $labels.kind }} requests failed: {{ $labels.outcome }}'
+      - alert: TensorFoldVisionNoProgress
+        expr: |
+          (tensorfold:vision_requests_active{job="tensorfold-vision"} > 0)
+          and on (job, instance) (time() - tensorfold:telemetry_last_work_timestamp_seconds{job="tensorfold-vision"} > 120)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Vision work has remained active without an RPC terminal event'

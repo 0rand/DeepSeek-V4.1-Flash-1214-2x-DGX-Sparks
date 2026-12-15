@@ -1,0 +1,952 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index e297e6e8..757e3d69 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -68,6 +68,8 @@ pub const LaneHost = struct {
+     decoded_rows: bool = false, // the backend prefills Request.decode_spans with decoded rows' arithmetic, cache or not
+     health: ?api.HealthSource = null,
+     fsr: ?@import("engine_status.zig").FsrSource = null, // the backend's SSD-expert cache counts; null: Status.fsr stays null
++    telemetry: ?api.telemetry.Source = null, // invoked only by the owning engine thread before CPU publication
++    pool_observer: ?PoolObserver = null, // observes capacity without taking admission ownership
+     frame_key: ?*const fn (images: []const api.Image) u32 = null, // a family's image frame (0: text's), in the cache key
+     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
+     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
+@@ -105,6 +107,10 @@ pub const LaneHost = struct {
+     keep_reply: bool = false, // opt-in exact reply-end snapshot before slot release (lane_host_reply_keep.zig)
+     reply_hook: reply_keep.Hook = .{},
+     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
++    pub const PoolObserver = struct {
++        ctx: *anyopaque,
++        read: *const fn (*anyopaque) ?api.load_ledger.Pool,
++    };
+     const Lesson = struct { request: *const api.LearnRequest, sink: api.LearnSink };
+     pub const Job = @import("lane_job.zig").Job;
+     pub const Load = load;
+@@ -228,6 +234,7 @@ pub const LaneHost = struct {
+         if (h.closing.load(.acquire)) return error.Closed; // a stopped host has freed the queues status publication walks
+         const job = h.gpa.create(Job) catch return error.Busy;
+         job.* = .{ .host = h, .id = id, .request = request, .sink = sink, .submitted = std.Io.Clock.awake.now(h.io).toNanoseconds() };
++        job.telemetry.submitted_ns = job.submitted;
+         // written before the lock: a trace line never holds the host's mutex (a refused request's line stays alone)
+         if (h.trace) |t| t.line(.{ .t0_ns = job.submitted, .t1_ns = job.submitted, .kind = .submit, .id = id, .rows_to = request.prompt.len });
+         h.mutex.lockUncancelable(h.io);
+@@ -303,6 +310,8 @@ pub const LaneHost = struct {
+     pub fn send(h: *LaneHost, job: *Job) void {
+         const emitted = job.stream.emitted();
+         if (emitted.len > job.delivered) {
++            // Server-observed committed-token availability; a burst has zero internal gaps.
++            job.telemetry.available(std.Io.Clock.awake.now(h.io).toNanoseconds(), emitted.len - job.delivered);
+             if (job.stream.logprobs != null) emit(job, .{ .logprobs = job.stream.rows.items[job.delivered..emitted.len] });
+             emit(job, .{ .tokens = emitted[job.delivered..] });
+             status.noteDecoded(h, job, emitted.len);
+@@ -331,6 +340,7 @@ pub const LaneHost = struct {
+         h.lock();
+         h.memory_lanes = null; // a lane may have freed: the next admission asks the backend for memory again
+         ledger.release(h, job); // its stream's caches are already freed (reaped, discarded or released)
++        _ = load.finished(h, job, reason);
+         load.ended(job);
+         h.unlock();
+         if (h.rounds) |rd| rd.vtable.left(rd.ctx, @intFromPtr(job));
+@@ -340,7 +350,25 @@ pub const LaneHost = struct {
+         h.gpa.free(job.marks);
+         h.gpa.free(job.key);
+         const s = &job.stream;
+-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .grammar = if (s.grammar_time.windows > 0) s.grammar_time else null, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .prefill_widths = s.prefill_widths.items, .loop_period = s.loop_period, .gpu_seconds = s.gpu_seconds, .memory_version = job.memory_version, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .remote_prefix = if (s.reuse.remote) s.cached else 0, .pulled_prefix = if (s.reuse.pulled) s.cached else 0, .prompt_cache = if (h.cache != null) job.why.ended(job.stream.cached) else if (job.stream.cache_why) |w| w.ended(job.stream.cached) else null } else .{};
++        if (job.started) job.telemetry.committed(s.emitted()) else job.telemetry.committed(&.{});
++        const runtime = job.telemetry.snapshot(job.phase());
++        const stats: Stats = if (job.started) .{
++            .rounds = s.rounds,
++            .grammar = if (s.grammar_time.windows > 0) s.grammar_time else null,
++            .drafted = s.drafted,
++            .accepted = s.accepted,
++            .min_rows = s.min_rows,
++            .prefill_widths = s.prefill_widths.items,
++            .loop_period = s.loop_period,
++            .gpu_seconds = s.gpu_seconds,
++            .memory_version = job.memory_version,
++            .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null,
++            .remote_prefix = if (s.reuse.remote) s.cached else 0,
++            .pulled_prefix = if (s.reuse.pulled) s.cached else 0,
++            .prompt_cache = if (h.cache != null) job.why.ended(job.stream.cached) else if (job.stream.cache_why) |w| w.ended(job.stream.cached) else null,
++            .telemetry = runtime,
++            .speculation = s.speculation,
++        } else .{ .telemetry = runtime };
+         var told = if (job.started) recalls.finished(h, job, reason, stats) else stats;
+         told.queued_seconds = if (job.admitted_ns) |at| @as(f64, @floatFromInt(@max(0, at - job.submitted))) / 1e9 else 0;
+         if (job.started and job.delivered > 0 and job.request.max_tokens > 0 and
+diff --git a/zig/src/core/lane_host_end.zig b/zig/src/core/lane_host_end.zig
+index f1e91bf4..c315ff25 100644
+--- a/zig/src/core/lane_host_end.zig
++++ b/zig/src/core/lane_host_end.zig
+@@ -30,6 +30,7 @@ pub fn takeCancels(h: *LaneHost) void {
+         };
+         h.unlock();
+         if (found) |job| {
++            job.markCancel(false);
+             if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
+                 h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
+                 @import("lane_host_load.zig").calling(h, job);
+@@ -154,10 +155,14 @@ pub fn closeAll(h: *LaneHost) void {
+     defer queued.deinit(h.gpa);
+     defer admitted.deinit(h.gpa);
+     for (admitted.items) |job| {
++        job.markCancel(true);
+         if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+         h.finish(job, .cancelled, "");
+     }
+-    for (queued.items) |job| h.finish(job, .cancelled, "");
++    for (queued.items) |job| {
++        job.markCancel(true);
++        h.finish(job, .cancelled, "");
++    }
+ }
+ 
+ /// A memory prefix its backend could not restore: back to the queue's front to run its own prompt, without memory.
+diff --git a/zig/src/core/lane_host_load.zig b/zig/src/core/lane_host_load.zig
+index 33b55bde..301e518c 100644
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -22,6 +22,12 @@ pub const State = struct {
+     prefill_cache: u64 = 0,
+     decode: u64 = 0,
+     busy_ns: u64 = 0,
++    prefill_batches: u64 = 0,
++    prefill_pieces: u64 = 0,
++    prefill_rows: u64 = 0,
++    finished: [ledger.terminal.outcomes]u64 = @splat(0),
++    cancellations: [ledger.terminal.phases][ledger.terminal.cancel_sources]u64 = @splat(@splat(0)),
++    workset_revision: u64 = 0,
+     failures: [ledger.reasons.failures]u64 = @splat(0),
+     restore_fallbacks: u64 = 0,
+     /// The pool's last census, from the thread that changed the pool (under `mutex`); null: no pool watched.
+@@ -44,6 +50,11 @@ pub const Pass = struct {
+     call_ns: i96 = 0,
+     /// Call time not yet counted: it moves into `busy_ns` only with this pass's own tokens.
+     pending_ns: u64 = 0,
++    /// Round planners credit explicit piece boundaries, not a guessed whole-prompt remainder.
++    round: bool = false,
++    cache_credited: bool = false,
++    counted_call: bool = false,
++    frontier: u32 = 0,
+ };
+ 
+ /// Engine.load: the server's producer at attach (published at once), null at detach.
+@@ -82,7 +93,8 @@ pub fn began(h: *LaneHost, job: *Job) void {
+         h.lock();
+         defer h.unlock(); // its publish sees the pass and its fill together: a blocking prefill may unlock no more
+         const hint = job.stream.fill_at.load(.monotonic);
+-        job.load = .{ .on = true, .hint = hint, .sure = hint == 0 };
++        job.load = .{ .on = true, .hint = hint, .sure = hint == 0, .round = h.rounds != null };
++        if (!job.request.background) h.load.workset_revision +%= 1;
+         job.fill_on.store(true, .release); // status readers count the fill from here until the pass reports
+     }
+     @import("lane_host_status.zig").publish(h); // a reader sees the fill start at once
+@@ -91,6 +103,7 @@ pub fn began(h: *LaneHost, job: *Job) void {
+ /// A backend prompt call for `job` starts now (engine thread).
+ pub fn calling(h: *LaneHost, job: *Job) void {
+     job.load.call_ns = clock(h);
++    job.load.counted_call = false;
+ }
+ 
+ /// A prompt call returned with its pass still open, as a lone driver's hand-off: its time stays with the pass.
+@@ -105,7 +118,7 @@ pub fn progress(h: *LaneHost, job: *Job) void {
+     h.lock();
+     defer h.unlock();
+     const p = &job.load;
+-    if (!p.on) return; // reported already, as by an early first token inside the chunk
++    if (!p.on or p.round) return; // round calls credit explicit successful pieces, with shared time once
+     take(h, p);
+     const s = &job.stream;
+     if (s.cached == p.hint or s.reuse_failed) p.sure = true; // a returned chunk has settled the restore
+@@ -115,6 +128,8 @@ pub fn progress(h: *LaneHost, job: *Job) void {
+     if (d == 0) return;
+     h.load.prefill_compute += d;
+     p.credited += d;
++    h.load.prefill_rows += d;
++    countCall(h, p);
+     h.load.busy_ns += p.pending_ns;
+     p.pending_ns = 0;
+ }
+@@ -124,13 +139,25 @@ pub fn credit(h: *LaneHost, job: *Job) void {
+     if (job.stream.reuse_failed) fallback(h, job);
+     const p = &job.load;
+     if (!p.on) return;
++    if (p.round) {
++        const computed_to: u32 = @intCast(@min(job.request.prompt.len, job.stream.cache_len));
++        const rows = computed_to -| p.frontier;
++        h.load.prefill_compute += rows;
++        h.load.prefill_rows += rows;
++        job.round_final_pending = @intCast(job.request.prompt.len -| @max(computed_to, p.frontier));
++        if (!p.cache_credited) h.load.prefill_cache += job.stream.cached;
++        ended(job);
++        return;
++    }
+     take(h, p);
+     const s = &job.stream;
+     const c = (@as(u32, @intCast(job.request.prompt.len)) -| s.cached) -| p.credited;
+     h.load.prefill_cache += s.cached;
+     h.load.prefill_compute += c;
++    h.load.prefill_rows += c;
++    if (c > 0) countCall(h, p);
+     if (c > 0) h.load.busy_ns += p.pending_ns; // a pass its progress already covered adds no time without tokens
+-    job.load = .{};
++    ended(job);
+ }
+ 
+ /// One batched call: every completed prompt and the call's time once, before any of them reports alone.
+@@ -138,25 +165,86 @@ pub fn creditBatch(h: *LaneHost, jobs: []const *Job, done: []const bool, t0: i96
+     h.lock();
+     defer h.unlock();
+     var compute: u64 = 0;
++    var pieces: u64 = 0;
+     for (jobs, done) |job, d| {
+         if (!d or !job.load.on) continue; // a prompt whose pass failed counts nothing
+         const s = &job.stream;
+         compute += (@as(u32, @intCast(job.request.prompt.len)) -| s.cached) -| job.load.credited;
++        h.load.prefill_rows += (@as(u32, @intCast(job.request.prompt.len)) -| s.cached) -| job.load.credited;
++        pieces += 1;
+         h.load.prefill_cache += s.cached;
+-        job.load = .{};
++        ended(job);
+     }
+     h.load.prefill_compute += compute;
+     if (compute > 0) h.load.busy_ns += @intCast(@max(0, clock(h) - t0));
++    if (compute > 0) {
++        h.load.prefill_batches += 1;
++        h.load.prefill_pieces += pieces;
++    }
++}
++
++/// Credit one completed logical prompt piece after its shared forward succeeded.
++pub fn roundPiece(h: *LaneHost, job: *Job, start_raw: u64, end_raw: u64) void {
++    h.lock();
++    defer h.unlock();
++    h.load.prefill_batches += 1;
++    pieceLocked(h, job, start_raw, end_raw);
++}
++
++/// Shared prompt-forward time is accumulated once for the whole round batch.
++pub fn roundBusy(h: *LaneHost, ns: u64) void {
++    h.lock();
++    defer h.unlock();
++    h.load.busy_ns +|= ns;
++}
++
++/// Credit a sampled shared-forward batch once and each logical piece inside it.
++pub fn roundPieces(h: *LaneHost, jobs: []const *Job, legacy: anytype) void {
++    h.lock();
++    defer h.unlock();
++    h.load.prefill_batches += 1;
++    for (jobs, legacy) |job, piece| pieceLocked(h, job, piece.start, piece.end);
++}
++
++fn pieceLocked(h: *LaneHost, job: *Job, start_raw: u64, end_raw: u64) void {
++    const p = &job.load;
++    if (!p.on) return;
++    if (!p.cache_credited) {
++        const cached = if (job.stream.reuse_failed) 0 else job.stream.cached;
++        h.load.prefill_cache += cached;
++        p.frontier = @max(p.frontier, cached);
++        p.cache_credited = true;
++    }
++    p.round = true; // a round planner's explicit piece boundary owns the work count
++    const start: u32 = @intCast(@min(start_raw, std.math.maxInt(u32)));
++    const end: u32 = @intCast(@min(end_raw, std.math.maxInt(u32)));
++    const from = @max(start, p.frontier);
++    const rows = end -| from;
++    if (rows > 0) {
++        h.load.prefill_compute += rows;
++        h.load.prefill_rows += rows;
++        p.frontier = @max(p.frontier, end);
++    }
++    h.load.prefill_pieces += 1;
+ }
+ 
+ /// The pass ends without a report: its time leaves with its uncounted tokens; the caller holds the host mutex.
+ pub fn ended(job: *Job) void {
++    if (job.load.on and !job.request.background) job.host.load.workset_revision +%= 1;
+     job.load = .{};
+ }
+ 
+-/// `n` output tokens committed now; a request's first comes from its prompt pass; the caller holds the host mutex.
+-pub fn decoded(h: *LaneHost, n: usize, first: bool) void {
++/// Credit each committed output once, even if cancellation bypassed token delivery; caller holds host mutex.
++pub fn decoded(h: *LaneHost, job: *Job, emitted: usize) void {
++    const n = emitted -| job.work_delivered;
++    const first = job.work_delivered == 0;
+     h.load.decode += n - @intFromBool(first and n > 0);
++    if (first and n > 0) {
++        h.load.prefill_compute += job.round_final_pending;
++        h.load.prefill_rows += job.round_final_pending;
++        job.round_final_pending = 0;
++    }
++    job.work_delivered = emitted;
+ }
+ 
+ pub fn clock(h: *const LaneHost) i96 {
+@@ -171,10 +259,17 @@ fn take(h: *const LaneHost, p: *Pass) void {
+     p.call_ns = t;
+ }
+ 
+-/// The `work` group; a family round planner mixes streams in one pass, so its time has no pass to go to.
++/// Both ordinary and explicit-piece paths publish only work measured at their owning call boundaries.
+ fn work(h: *const LaneHost) ?ledger.Work {
+-    if (h.rounds != null) return null;
+-    return .{ .prefill_compute = h.load.prefill_compute, .prefill_cache = h.load.prefill_cache, .decode = h.load.decode, .prefill_busy_ns = h.load.busy_ns };
++    return .{
++        .prefill_compute = h.load.prefill_compute,
++        .prefill_cache = h.load.prefill_cache,
++        .decode = h.load.decode,
++        .prefill_busy_ns = h.load.busy_ns,
++        .prefill_batches = h.load.prefill_batches,
++        .prefill_pieces = h.load.prefill_pieces,
++        .prefill_rows = h.load.prefill_rows,
++    };
+ }
+ 
+ /// A pool change, on the thread that made it: the census goes to the ledger without the host lock.
+@@ -228,7 +323,9 @@ fn requests(h: *const LaneHost) ledger.Requests {
+         waiting_tokens += job.request.prompt.len;
+         by_reason[@backingInt(job.wait_reason)] += 1; // stored on the admission path: nothing is asked here
+     }
+-    const left = filling(h);
++    const state = states(h);
++    const progress_ = fillProgress(h);
++    const left = progress_.left;
+     return .{
+         .running = @intCast(h.admitted.items.len),
+         .waiting = @intCast(h.queued.items.len),
+@@ -241,21 +338,74 @@ fn requests(h: *const LaneHost) ledger.Requests {
+         .waiting_by_reason = by_reason,
+         .failures = h.load.failures,
+         .restore_fallbacks = h.load.restore_fallbacks,
++        .finished = h.load.finished,
++        .cancellations = h.load.cancellations,
++        .prefill = state.prefill,
++        .decode = state.decode,
++        .paused = state.paused,
++        .prefill_total = progress_.total,
++        .prefill_processed = progress_.processed,
++        .workset_revision = h.load.workset_revision,
+     };
+ }
+ 
+-/// Prompt tokens left in the foreground passes filling now: 0 for none, null when the backend reports no progress.
+-fn filling(h: *const LaneHost) ?u64 {
+-    var left: u64 = 0;
+-    var any = false;
++fn countCall(h: *LaneHost, p: *Pass) void {
++    if (p.counted_call) return;
++    p.counted_call = true;
++    h.load.prefill_batches += 1;
++    h.load.prefill_pieces += 1;
++}
++
++const StreamStates = struct { prefill: u32 = 0, decode: u32 = 0, paused: u32 = 0 };
++fn states(h: *const LaneHost) StreamStates {
++    var out: StreamStates = .{};
+     for (h.admitted.items) |job| {
+-        if (!job.fill_on.load(.acquire) or job.request.background or !job.load.on) continue; // reported: none left
+-        any = true;
+-        const done: u64 = if (job.load.sure) job.stream.fill_at.load(.monotonic) else 0; // a reuse hint is not progress
+-        left += job.request.prompt.len -| done;
++        if (job.prefilled == null) out.prefill += 1 else if (job.started and job.stream.paused)
++            out.paused += 1
++        else
++            out.decode += 1;
++    }
++    return out;
++}
++
++const FillProgress = struct { total: ?u64 = 0, processed: ?u64 = 0, left: ?u64 = 0 };
++fn fillProgress(h: *const LaneHost) FillProgress {
++    var out: FillProgress = .{};
++    var uncertain = false;
++    for (h.admitted.items) |job| {
++        if (!job.fill_on.load(.acquire) or job.request.background or !job.load.on) continue;
++        if (!job.load.round and !h.core.backend.vtable.reports_fill)
++            return .{ .total = null, .processed = null, .left = null };
++        const done: u64 = if (job.load.sure) job.stream.fill_at.load(.monotonic) else 0;
++        out.left.? += job.request.prompt.len -| done;
++        out.total.? += job.request.prompt.len -| job.stream.cached;
++        out.processed.? += @min(job.request.prompt.len, done) -| job.stream.cached;
++        uncertain = uncertain or !job.load.sure;
++    }
++    if (uncertain) {
++        out.total = null;
++        out.processed = null;
++    }
++    return out;
++}
++
++/// One accepted job's actual terminal transition, under the host mutex, never a cancellation signal.
++pub fn finished(h: *LaneHost, job: *Job, reason: @import("engine_api.zig").Reason) bool {
++    if (!job.telemetry.finish()) return false;
++    const outcome: ledger.terminal.Outcome = switch (reason) {
++        .length => .length,
++        .cancelled => .cancelled,
++        .failed => .@"error",
++        else => .stop,
++    };
++    h.load.finished[@intFromEnum(outcome)] += 1;
++    if (reason == .cancelled) {
++        const phase = job.telemetry.terminal_phase orelse job.phase();
++        const source = job.telemetry.terminal_source;
++        if (source != .backend_error)
++            h.load.cancellations[@intFromEnum(phase)][@intFromEnum(source)] += 1;
+     }
+-    if (any and !h.core.backend.vtable.reports_fill) return null;
+-    return left;
++    return true;
+ }
+ 
+ test {
+diff --git a/zig/src/core/lane_host_status.zig b/zig/src/core/lane_host_status.zig
+index 2a6fe229..c0b25a05 100644
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -22,7 +22,9 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
+             std.atomic.spinLoopHint();
+             continue;
+         }
++        h.st.copy_mutex.lockUncancelable(h.io);
+         s = h.st.snap;
++        h.st.copy_mutex.unlock(h.io);
+         const slot = s.slot;
+         _ = h.st.readers[slot].fetchAdd(1, .acq_rel);
+         if (h.st.seq.load(.acquire) != v1) {
+@@ -44,6 +46,7 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
+         if (stable) break;
+     }
+     out.* = .{
++        .telemetry = s.telemetry,
+         .engine_stalls_total = h.stall.count(),
+         .healthy = !h.stall.unhealthy.load(.acquire) and !h.closing.load(.acquire) and !h.stale.load(.acquire) and (if (h.health) |source| source.read(source.ctx) else true),
+         .failure = if (h.health) |source| (if (source.reason) |read_reason| read_reason(source.ctx) else null) else null,
+@@ -67,6 +70,9 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
+ /// The lane host's status state: the published snapshot, its seqlock, the live slots and the round-wait counter.
+ pub const State = struct {
+     snap: Snapshot = .{},
++    copy_mutex: std.Io.Mutex = .init, // guards the fixed snapshot copy; the seqlock also protects slot lifetimes
++    work_seen: u64 = 0,
++    last_work_ns: u64 = 0,
+     seq: std.atomic.Value(u32) = .init(0), // odd while the engine thread publishes
+     live_slots: [2]std.ArrayList(u32) = .{ .empty, .empty },
+     decode_slots: [2]std.ArrayList(Mark) = .{ .empty, .empty },
+@@ -104,13 +110,16 @@ pub fn freeSlots(h: *LaneHost) void {
+     h.st.live_tokens.deinit(h.gpa);
+     for (&h.st.live_slots) |*slot| slot.deinit(h.gpa);
+     for (&h.st.decode_slots) |*slot| slot.deinit(h.gpa);
++    h.st.copy_mutex.lockUncancelable(h.io);
+     h.st.snap = .{};
++    h.st.copy_mutex.unlock(h.io);
+     h.st.seq.store(h.st.seq.load(.monotonic) +% 1, .release); // a late reader sees the empty terminal snapshot
+ }
+ 
+ /// The lane host's status state: the published snapshot, its seqlock, the live slots and the round-wait counter.
+ pub const Snapshot = struct {
+     slot: usize = 0,
++    telemetry: ?api.telemetry.Snapshot = null,
+     live_len: usize = 0,
+     running: usize = 0,
+     waiting: usize = 0,
+@@ -127,10 +136,33 @@ pub const Snapshot = struct {
+ 
+ /// Publishes the snapshot for the next read; the caller holds no lock (issue 3200).
+ pub fn publish(h: *LaneHost) void {
++    // Queue publication also runs on submitter threads. Only the model owner may inspect family bookkeeping.
++    const owner = h.st.engine_running.load(.acquire) and h.st.engine_id == std.Thread.getCurrentId();
++    var measured: ?api.telemetry.Snapshot = if (owner) if (h.telemetry) |source| source.read(source.ctx) else null else null;
++    if (owner) if (h.pool_observer) |source| if (source.read(source.ctx)) |census| {
++        @import("lane_host_load.zig").poolChanged(h, census);
++    };
+     h.lock();
+     defer h.unlock();
+     var tmp: api.Status = .{};
+     fillTotals(h, &tmp);
++    if (measured) |*value| {
++        const work = h.load.prefill_compute +% h.load.prefill_cache +% h.load.decode;
++        if (work != h.st.work_seen) {
++            h.st.work_seen = work;
++            h.st.last_work_ns = value.sampled_at_ns;
++        }
++        value.last_work_ns = h.st.last_work_ns;
++        value.phase = if (h.closing.load(.acquire)) .draining else if (tmp.fill_prompt_tokens != null or tmp.fill_unknown)
++            .prefill else if (h.admitted.items.len > 0) .decode else if (h.queued.items.len > 0) .blocked else .idle;
++        for (h.admitted.items) |job| if (job.started and job.stream.restoring) {
++            value.phase = .restore;
++            break;
++        };
++        if (h.health) |source| if (!source.read(source.ctx)) {
++            value.phase = .failed;
++        };
++    }
+     const slot = (h.st.snap.slot + 1) % 2;
+     h.st.seq.store(h.st.seq.load(.monotonic) | 1, .release); // odd: a reader retries
+     while (h.st.readers[slot].load(.acquire) != 0) std.atomic.spinLoopHint();
+@@ -142,7 +174,9 @@ pub fn publish(h: *LaneHost) void {
+     }
+     h.st.decode_slots[slot].clearRetainingCapacity();
+     h.st.decode_slots[slot].appendSlice(h.gpa, h.decoded.items) catch {};
++    h.st.copy_mutex.lockUncancelable(h.io);
+     h.st.snap = .{
++        .telemetry = measured orelse h.st.snap.telemetry,
+         .slot = slot,
+         .live_len = len,
+         .running = h.admitted.items.len,
+@@ -157,6 +191,7 @@ pub fn publish(h: *LaneHost) void {
+         .fill_unknown = tmp.fill_unknown,
+         .fill_run = tmp.fill_run,
+     };
++    h.st.copy_mutex.unlock(h.io);
+     h.st.seq.store(h.st.seq.load(.monotonic) +% 1, .release); // even: the copy is stable
+ }
+ 
+@@ -204,7 +239,7 @@ pub fn noteDecoded(h: *LaneHost, job: *LaneHost.Job, emitted: usize) void {
+         h.decoded.shrinkRetainingCapacity(keep);
+         const n = emitted - job.delivered;
+         h.decoded.append(h.gpa, .{ .at = now, .tokens = n }) catch {};
+-        @import("lane_host_load.zig").decoded(h, n, job.delivered == 0);
++        @import("lane_host_load.zig").decoded(h, job, emitted);
+     }
+     publish(h);
+ }
+diff --git a/zig/src/core/lane_job.zig b/zig/src/core/lane_job.zig
+index b563af59..43292b67 100644
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -20,6 +20,9 @@ pub const Job = struct {
+     /// the family's proposer (LaneHost.proposers), in place of `proposer`
+     custom: ?lanes.proposer.Proposer = null,
+     delivered: usize = 0,
++    work_delivered: usize = 0,
++    round_final_pending: u32 = 0,
++    telemetry: @import("request_telemetry.zig").State = .{},
+     started: bool = false,
+     prefill_sent: bool = false, // a lone driver's prefilled event went out
+     fill_began: bool = false, // its first prompt chunk ran
+@@ -67,6 +70,18 @@ pub const Job = struct {
+     pub fn noteAdmission(job: *Job) void {
+         job.wait_reason = .engine_busy;
+         if (job.admitted_ns == null) job.admitted_ns = std.Io.Clock.awake.now(job.host.io).toNanoseconds();
++        job.telemetry.admitted_ns = job.admitted_ns;
++    }
++
++    /// Classify only producer-known state; a backend marks its actual restore interval on the stream.
++    pub fn phase(job: *const Job) @import("request_telemetry.zig").Phase {
++        if (job.started and job.stream.restoring) return .restore;
++        if (job.admitted_ns == null) return .queue;
++        return if (job.prefilled == null) .prefill else .decode;
++    }
++
++    pub fn markCancel(job: *Job, shutdown: bool) void {
++        job.telemetry.mark(job.phase(), if (shutdown) .shutdown else .engine_cancel);
+     }
+ 
+     /// The words the cache names this request's states by.
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index cbfba02f..a53ad102 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -139,6 +139,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         return true;
+     };
+     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    var piece_ran = false;
+     if (h.core.cfg.piece_runs and h.core.backend.vtable.pieces != null) {
+         // bounded calls for the round's pieces; a failed batch drops each affected job once
+         var list: [16]lanes.backend.Backend.Piece = undefined;
+@@ -156,7 +157,10 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+                 jobs[n] = job;
+                 n += 1;
+             }
+-            if (n > 0) h.core.pieces(list[0..n]) catch |e| {
++            if (n > 0) if (h.core.pieces(list[0..n])) |_| {
++                piece_ran = true;
++                load.roundPieces(h, jobs[0..n], list[0..n]);
++            } else |e| {
+                 ends.failed(h, e);
+                 for (jobs[0..n], 0..) |job, i| {
+                     const seen = for (jobs[0..i]) |previous| {
+@@ -171,12 +175,16 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         did = true;
+         const job: *Job = @ptrFromInt(piece.key);
+         if (job.stream.finished) continue;
+-        h.core.piece(&job.stream, piece.start, piece.end, piece.save) catch |e| {
++        if (h.core.piece(&job.stream, piece.start, piece.end, piece.save)) |_| {
++            piece_ran = true;
++            load.roundPiece(h, job, piece.start, piece.end);
++        } else |e| {
+             ends.failed(h, e);
+             dropPiece(h, job, h.words(e));
+-        };
++        }
+     }
+     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    if (piece_ran) load.roundBusy(h, @intCast(@max(0, t1 - t0)));
+     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
+     const join = h.core.cfg.join_tail;
+     if (join and h.finals.items.len > 0) {
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 7fbfb782..e6f0b5ca 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -18,6 +18,7 @@ pub const Window = struct {
+     positions: []const u64, // the absolute position each row's draw is keyed at
+     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
+     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
++    provenance: @import("spec_metrics.zig").Provenance = .{},
+ 
+     pub fn rows(w: Window) usize {
+         return 1 + @as(usize, w.held) + w.tokens.len;
+@@ -244,6 +245,10 @@ pub const Backend = struct {
+     pub fn verify(b: Backend, windows: []const Window, out: []Verified) !void {
+         return b.vtable.verify(b.ptr, windows, out);
+     }
++    /// Also used by the split issue/complete path, only once completion succeeded.
++    pub fn verified(windows: []const Window) void {
++        for (windows) |w| w.stream.speculation.verify(w.provenance, w.positions);
++    }
+     pub fn keep(b: Backend, windows: []const Window, paths: []const []const u32) !void {
+         return b.vtable.keep(b.ptr, windows, paths);
+     }
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 5c8fac3f..c7ae8ab8 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -400,6 +400,7 @@ pub const Engine = struct {
+             for (committed_rows, committed.items, path[0..committed.items.len]) |*r, t, row| r.* = rows_lp[row].forToken(t);
+         }
+         const landed = try s.commit(e.gpa, committed.items, committed_rows);
++        s.speculation.commit(p.provenance(), positions, path, landed);
+         const got = committed.items[0..landed];
+         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+         const keep = path.len;
+@@ -465,12 +466,13 @@ pub const Engine = struct {
+         try e.backend.draftIn(e.arena.allocator(), asked);
+         for (asked) |r| {
+             r.stream.dropHeld(e.gpa);
+-            r.stream.next = .{ .count = r.heldDepth(e.backend) };
++            const source = r.stream.held_source;
++            r.stream.next = .{ .count = r.heldDepth(e.backend), .source = source };
+             if (r.heldDepth(e.backend) == 0 and e.backend.proposals()) {
+                 if (lone) |l| l.deinit(e.gpa);
+                 lone = null;
+             } else if (lone) |l| {
+-                if (r.lanes != null) r.stream.next = .{ .count = @intCast(l.parents.len), .parents = try e.gpa.dupe(i32, l.parents) };
++                if (r.lanes != null) r.stream.next = .{ .count = @intCast(l.parents.len), .parents = try e.gpa.dupe(i32, l.parents), .source = source };
+                 r.stream.lanes = l;
+                 lone = null;
+             } else if (r.heldDepth(e.backend) > 0) if (e.backend.vtable.tree) |tree| {
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index 06ce6346..a8554bf0 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -1,6 +1,7 @@
+ //! The lane engine's host core (Python lane_engine.py); backends run forwards and draws behind `backend.Backend`.
+ const std = @import("std");
+ 
++pub const spec_metrics = @import("spec_metrics.zig");
+ pub const proposal_score = @import("proposal_score.zig");
+ pub const proposal_head = @import("proposal_head.zig");
+ pub const table = @import("table.zig");
+@@ -162,4 +163,5 @@ test {
+ test {
+     _ = pocket_usage;
+     _ = repetition;
++    _ = @import("spec_metrics.zig");
+ }
+diff --git a/zig/src/core/lanes/outgrown.zig b/zig/src/core/lanes/outgrown.zig
+index d6899597..971a0e2a 100644
+--- a/zig/src/core/lanes/outgrown.zig
++++ b/zig/src/core/lanes/outgrown.zig
+@@ -29,6 +29,7 @@ pub fn one(e: *Engine, s: *Stream, plan: Plan, windows: []const be.Window, out:
+     }
+     mark(e, windows);
+     try b.verify(windows, out);
++    be.Backend.verified(windows);
+     return true;
+ }
+ 
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+index 132f9e08..d1b88143 100644
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -27,6 +27,8 @@ pub const Proposer = struct {
+         priced: bool = false,
+         /// Every non-forced round of the stream, whatever drafted it: the window's rows and its drafts kept.
+         round: ?*const fn (ptr: *anyopaque, rows: u32, kept: u32) void = null,
++        /// Actual newly produced tokens, before pricing/cuts; a memoized read does not advance this counter.
++        produced: ?*const fn (ptr: *anyopaque) u64 = null,
+     };
+ 
+     /// Tokens valid until the next `propose`.
+@@ -40,6 +42,14 @@ pub const Proposer = struct {
+         return if (tail.len == 0) p.propose(history, max_draft) else &.{};
+     }
+ 
++    pub fn proposeCounted(p: Proposer, stats: *@import("spec_metrics.zig").Stats, history: []const u32, tail: []const u32, max_draft: i64) ![]const u32 {
++        const before = if (p.vtable.produced) |read| read(p.ptr) else 0;
++        const tokens = try p.proposeAfter(history, tail, max_draft);
++        const count = if (p.vtable.produced) |read| read(p.ptr) - before else tokens.len;
++        stats.propose(.copy, @intCast(count));
++        return tokens;
++    }
++
+     pub fn eligible(p: Proposer, minimum: i64) bool {
+         if (p.lastMatch() >= minimum) return true;
+         return if (p.vtable.voted) |check| check(p.ptr) else false;
+@@ -128,7 +138,7 @@ pub const SuffixLookup = struct {
+         return .{ .ptr = s, .vtable = if (s.params.vote_below > 0) &vtable else &inactive_vtable };
+     }
+ 
+-    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .propose_after = afterFn, .last_match = lastMatchFn, .voted = votedFn, .last_end = lastEndFn, .observe = observeFn };
++    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .propose_after = afterFn, .last_match = lastMatchFn, .voted = votedFn, .last_end = lastEndFn, .observe = observeFn, .produced = producedFn };
+     const inactive_vtable: Proposer.VTable = blk: {
+         var result = vtable;
+         result.voted = null;
+@@ -145,6 +155,11 @@ pub const SuffixLookup = struct {
+         return s.proposeAfter(history, tail, max_draft);
+     }
+ 
++    fn producedFn(ptr: *anyopaque) u64 {
++        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
++        return @intCast(s.proposed_tokens);
++    }
++
+     fn votedFn(ptr: *anyopaque) bool {
+         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+         return s.last_source == .vote;
+diff --git a/zig/src/core/lanes/root_copy.zig b/zig/src/core/lanes/root_copy.zig
+index 9bd8a595..e2b14a60 100644
+--- a/zig/src/core/lanes/root_copy.zig
++++ b/zig/src/core/lanes/root_copy.zig
+@@ -14,7 +14,7 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
+             if (!e.cfg.lone_copies and e.alone) continue;
+             const pending = try e.readFeed(r.first orelse continue);
+             const most = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
+-            const got = p.proposeAfter(s.context.items, &.{pending}, most) catch continue;
++            const got = p.proposeCounted(&s.speculation, s.context.items, &.{pending}, most) catch continue;
+             const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+             break :blk got.len >= least and p.eligible(e.cfg.enter_match);
+         } else (try win.copyProposal(e, s)).tokens.len > 0;
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 704e0740..00963a6f 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -26,6 +26,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+     errdefer abort(e);
+     @import("outgrown.zig").mark(e, r.windows);
+     try e.backend.verify(r.windows, r.out);
++    be.Backend.verified(r.windows);
+     try close(e, &r, independent, ask, true);
+ }
+ 
+diff --git a/zig/src/core/lanes/stage_rounds.zig b/zig/src/core/lanes/stage_rounds.zig
+index af3785a2..c9ee0460 100644
+--- a/zig/src/core/lanes/stage_rounds.zig
++++ b/zig/src/core/lanes/stage_rounds.zig
+@@ -110,6 +110,7 @@ fn complete(e: *Engine, comptime ask: anytype) !void {
+     errdefer shared_round.abort(e);
+     const r = &fl.round;
+     try e.backend.vtable.verify_complete.?(e.backend.ptr, r.windows, r.out);
++    @import("backend.zig").Backend.verified(r.windows);
+     const timed = st.flights.len == 1; // overlapped rounds' times are no one round's price
+     try if (e.cfg.plain_guard) shared_round.close(e, r, true, ask, timed) else shared_round.close(e, r, false, ask, timed);
+ }
+@@ -121,6 +122,7 @@ fn abandon(e: *Engine) void {
+         const fl = &st.flights[st.first];
+         st.first = (st.first + 1) % st.flights.len;
+         st.count -= 1;
+-        e.backend.vtable.verify_complete.?(e.backend.ptr, fl.round.windows, fl.round.out) catch {};
++        e.backend.vtable.verify_complete.?(e.backend.ptr, fl.round.windows, fl.round.out) catch continue;
++        @import("backend.zig").Backend.verified(fl.round.windows);
+     }
+ }
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 2c8de5a6..923062ed 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -101,6 +101,7 @@ pub const Held = struct {
+     count: u32,
+     tokens: ?[]u32 = null,
+     parents: ?[]i32 = null,
++    source: ?@import("spec_metrics.zig").Source = null,
+ };
+ 
+ /// One image of a prompt: tower input (patches [gh * gw, width]) for the `tokens` placeholder rows from `at`.
+@@ -213,6 +214,7 @@ pub const Stream = struct {
+     fill_at: std.atomic.Value(u32) = .init(0), // prompt tokens the pass has prefilled; the engine thread writes
+     fed: u32 = 0, // the pass's replay frontier: rows its forward has computed (0: none reported; a drafter reads fill_at)
+     reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
++    restoring: bool = false, // true only inside the actual session restore operation; retained on restore error
+     reuse_error: ?anyerror = null, // the rejected restore's reason, logged once when its cache borrow is reported
+     context: std.ArrayList(u32) = .empty,
+     pending: ?u32 = null,
+@@ -236,6 +238,8 @@ pub const Stream = struct {
+     copied_broke: [2]f64 = .{ 0, 0 }, // and its copies that broke before their end
+     drafted: u64 = 0,
+     accepted: u64 = 0,
++    speculation: @import("spec_metrics.zig").Stats = .{},
++    held_source: ?@import("spec_metrics.zig").Source = null, // set by an identified producer, never by token equality
+     branch_rows: u64 = 0, // suffix-match branch rows verified (lanes/fill.zig)
+     branch_accepted: u64 = 0, // of those, rows on the accepted path
+     graft_hit: f64 = 1, // recent share of grafted rows kept; a read of the chain that grafted none counts as a miss
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index e2d063d5..52c0724b 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -26,6 +26,7 @@ pub const Plan = struct {
+     position: u64, // the stream's cache length when the round started
+     kind: Kind,
+     held: u32 = 0, // head drafts the backend holds
++    head_source: ?@import("spec_metrics.zig").Source = null,
+     tokens: []const u32 = &.{}, // drafts known on the host (forced, copied, tree)
+     forced: []const u32 = &.{},
+     parents: ?[]const i32 = null, // a tree's drafts' parents
+@@ -53,6 +54,14 @@ pub const Plan = struct {
+         const i = r - p.branch_from;
+         return i < p.graft_recalled.len and p.graft_recalled[i];
+     }
++
++    pub fn provenance(p: Plan) @import("spec_metrics.zig").Provenance {
++        return .{
++            .source = if (p.kind == .copy) .copy else if (p.kind == .head) p.head_source else null,
++            .copy_from = if (p.kind != .forced) p.branch_from else 0,
++            .end = if (p.kind == .forced) 0 else if (p.grammar_from > 0) p.grammar_from else if (p.hint_from > 0) p.hint_from else p.count() + 1,
++        };
++    }
+ };
+ 
+ /// A copied continuation and its source: the stream's own context, or Recall's record.
+@@ -62,6 +71,8 @@ pub const Copy = struct { tokens: []const u32 = &.{}, recalled: bool = false };
+ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
+     const a = e.arena.allocator();
+     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
++    if (s.drafts and (s.proposer != null or s.recall != null or e.cfg.fill_lanes > 0))
++        s.speculation.enable(.copy, @max(e.cfg.max_copy, e.cfg.head_depth + e.cfg.fill_lanes));
+     if (e.backend.proposals() and s.proposal_depth == 0) s.dropHeld(e.gpa);
+     const queued = s.next;
+     s.next = null;
+@@ -94,6 +105,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
+             p.tokens = try a.dupe(u32, copy.tokens);
+         } else if (s.drafts and queued != null) {
+             const q = queued.?;
++            p.head_source = q.source;
+             if (q.tokens) |t| {
+                 p.tokens = try a.dupe(u32, t);
+                 if (q.parents) |parents| {
+@@ -222,14 +234,16 @@ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
+     const most = @min(@as(i64, width), s.draftRoom() - 1);
+     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
+         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
+-        if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
+-        const copied = p.proposeAfter(s.context.items, &.{}, @min(@as(i64, @import("shared_copy.zig").width(e, s, width)), s.draftRoom() - 1)) catch &.{};
++        if (p.vtable.priced) return .{ .tokens = p.proposeCounted(&s.speculation, s.context.items, &.{}, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
++        const copied = p.proposeCounted(&s.speculation, s.context.items, &.{}, @min(@as(i64, @import("shared_copy.zig").width(e, s, width)), s.draftRoom() - 1)) catch &.{};
+         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+         if (copied.len >= least and p.eligible(e.cfg.enter_match)) return .{ .tokens = copied };
+     };
+     const r = s.recall orelse return .{};
+     if (most < 2) return .{};
++    const before = r.proposed;
+     const got = r.propose(s.context.items, @intCast(most), s.rounds);
++    s.speculation.propose(.copy, @intCast(r.proposed - before));
+     return if (got.len >= 2) .{ .tokens = got, .recalled = true } else .{};
+ }
+ 
+@@ -582,7 +596,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
+     const ds = try accept.depths(a, parents);
+     const positions = try a.alloc(u64, rows);
+     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
+-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
++    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks, .provenance = p.provenance() };
+ }
+ 
+ pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
+diff --git a/zig/src/core/load_ledger.zig b/zig/src/core/load_ledger.zig
+index fda1bf17..283fb667 100644
+--- a/zig/src/core/load_ledger.zig
++++ b/zig/src/core/load_ledger.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const api = @import("engine_api.zig");
+ /// The fixed wait, refusal and failure reasons the ledger counts by (wait_reason.zig).
+ pub const reasons = @import("wait_reason.zig");
++pub const terminal = @import("request_telemetry.zig");
+ 
+ /// The model routes `http_requests_active` counts apart; a fixed set, so the label never grows.
+ pub const RouteGroup = enum { chat_completions, completions, responses, messages, embeddings, speech, other };
+@@ -22,6 +23,14 @@ pub const Requests = struct {
+     started: u64 = 0,
+     requeued: u64 = 0,
+     yields: u64 = 0,
++    finished: [terminal.outcomes]u64 = @splat(0),
++    cancellations: [terminal.phases][terminal.cancel_sources]u64 = @splat(@splat(0)),
++    prefill: u32 = 0,
++    decode: u32 = 0,
++    paused: u32 = 0,
++    prefill_total: ?u64 = 0,
++    prefill_processed: ?u64 = 0,
++    workset_revision: u64 = 0,
+     /// The queued requests by their stored wait reason: they sum to `waiting`.
+     waiting_by_reason: [reasons.waits]u32 = @splat(0),
+     /// Requests the host took and ended failed, by reason.
+@@ -38,7 +47,15 @@ pub const Requests = struct {
+ };
+ 
+ /// The `work` group: prompt and output tokens as they are computed, and the engine time of their prompt calls.
+-pub const Work = struct { prefill_compute: u64 = 0, prefill_cache: u64 = 0, decode: u64 = 0, prefill_busy_ns: u64 = 0 };
++pub const Work = struct {
++    prefill_compute: u64 = 0,
++    prefill_cache: u64 = 0,
++    decode: u64 = 0,
++    prefill_busy_ns: u64 = 0,
++    prefill_batches: u64 = 0,
++    prefill_pieces: u64 = 0,
++    prefill_rows: u64 = 0,
++};
+ 
+ /// A page pool's census in tokens; `run` is null when the family needs no contiguous run.
+ pub const Pool = struct { capacity: u64 = 0, available: u64 = 0, reclaimable: u64 = 0, promised: u64 = 0, run: ?bool = null };
+@@ -208,8 +225,11 @@ pub const Ledger = struct {
+         if (l.cur.requests) |r| {
+             std.debug.assert(r.waitingTotal() == r.waiting); // one stored reason a queued request
+             s.requests = addRequests(r, l.base.requests.?);
++        } else if (l.base.requests.?.started > 0) {
++            s.requests = l.base.requests;
+         }
+         if (l.cur.work) |w| s.work = addWork(w, l.base.work.?);
++        if (s.work == null and l.attached == null and l.base.requests.?.started > 0) s.work = l.base.work;
+         if (l.cur.capacity) |c| if (c.mode == .window or l.cur.pool != null) {
+             s.capacity = c;
+             s.pool = l.cur.pool;
+@@ -227,6 +247,10 @@ fn fold(base: *Groups, cur: Groups) void {
+         b.yields += r.yields;
+         for (&b.failures, r.failures) |*x, y| x.* += y;
+         b.restore_fallbacks += r.restore_fallbacks;
++        for (&b.finished, r.finished) |*x, y| x.* += y;
++        for (&b.cancellations, r.cancellations) |*row, values| {
++            for (row, 0..) |*x, i| x.* += values[i];
++        }
+     }
+     if (cur.work) |w| base.work = addWork(w, base.work.?);
+ }
+@@ -239,11 +263,17 @@ fn addRequests(r: Requests, base: Requests) Requests {
+     out.yields += base.yields;
+     for (&out.failures, base.failures) |*x, y| x.* += y;
+     out.restore_fallbacks += base.restore_fallbacks;
++    for (&out.finished, base.finished) |*x, y| x.* += y;
++    for (&out.cancellations, base.cancellations) |*row, values| {
++        for (row, 0..) |*x, i| x.* += values[i];
++    }
+     return out;
+ }
+ 
+ fn addWork(w: Work, base: Work) Work {
+-    return .{ .prefill_compute = w.prefill_compute + base.prefill_compute, .prefill_cache = w.prefill_cache + base.prefill_cache, .decode = w.decode + base.decode, .prefill_busy_ns = w.prefill_busy_ns + base.prefill_busy_ns };
++    var out: Work = undefined;
++    inline for (@typeInfo(Work).@"struct".field_names) |name| @field(out, name) = @field(w, name) + @field(base, name);
++    return out;
+ }
+ 
+ test {

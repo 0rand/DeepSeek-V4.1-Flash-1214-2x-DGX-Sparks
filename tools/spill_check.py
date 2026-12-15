@@ -1,61 +1,20 @@
 #!/usr/bin/env python3
-"""End-to-end checks of the spill tier (wojo's GLM 0088/0110/0111, ported to the native engine) against a running
-server: every resume that must come from disk is proven by the engine's counters, and every reply is compared by
-strong token hash (tensorfold.token_sha) with a baseline record made on the unchanged image.
+"""End-to-end checks of the NVMe session tier against canonical native telemetry.
 
-    # 1. on the BASELINE server (the unchanged image, spill off): the replies every check must reproduce
-    python3 -I tools/spill_check.py record --out spill-base.json
-    # 2. on the CANDIDATE server (spill on, a separate SPILL_DIR), phase by phase; the caller restarts between them
-    python3 -I tools/spill_check.py run --baseline spill-base.json --phase main --receipt r-main.json \\
-        --rank0-dir $SPILL_DIR --rank1-dir $SPILL_DIR --rank1-shell "ssh gx10-b" --sudo
-    python3 -I tools/spill_check.py run ... --phase prerestart --state S.json     # then: stop.sh, and while stopped:
-    python3 -I tools/spill_check.py drop --state S.json --rank1-dir $SPILL_DIR --rank1-shell "ssh gx10-b" --sudo
-    python3 -I tools/spill_check.py run ... --phase postrestart --state S.json    # after start.sh
-    python3 -I tools/spill_check.py run ... --phase prekill --state S.json --resolve-cmd "R" --kill-cmd "K"
-    python3 -I tools/spill_check.py run ... --phase postkill --state S.json       # after the caller started it again
-    python3 -I tools/spill_check.py estimate --baseline spill-base.json --item F1  # F1's write size, for the floor
-    python3 -I tools/spill_check.py run ... --phase floor --floor-margin-bytes M   # floor = free disk - M, M < need
+The tool uses only tensorfold: session/spill/request families from /metrics, the additive
+/v1/load Snapshot for readiness, and full server token_sha256 hashes for reply equality.
+No retired /health prompt_cache object is consulted or reconstructed.
 
-Phases and their checks (each PASS / FAIL / SKIP, SKIP = not exercised and why; exit 1 on any FAIL, or any SKIP with
---strict):
-  main         seed every item (its reply == baseline; its point committed: spill.writes_committed), evict memory
-               with fillers until every older kept state is gone (prompt_cache.evicted), then:
-               evict           the hit restores from disk (disk_hits_committed +1, restored_tokens > 0), reply == base
-               corrupt-block   one byte of a block flipped on one rank: no disk hit, restore refused/failed or a CRC
-               corrupt-small   / size error counted, reply == baseline (recomputed). truncate-*: the file cut in half
-               truncate-block  (default ranks: corrupt on rank 0, truncate on rank 1 when its directory is given)
-               truncate-small
-               remove-small    rank 1's small-state file removed while running (the store answers presence from
-                               its in-memory index, so the read itself fails): no disk hit, read_failed /
-                               restores_failed counted, reply == baseline
-               cancel          a long restore's client leaves mid-restore: restores_cancelled +1, nothing left active,
-                               the same request again == baseline
-               dual-restore    two restores at once while a third stream decodes: both from disk, all three replies
-                               == baseline; the decoder's worst inter-token gap is reported
-               sizes           restore TTFT per size (--sizes): from disk, reply == baseline
-               settled         no restore active, no parked request, no queued write left
-               pictures        (not in the default list: --checks pictures) P1, a picture before its text, keeps a
-                               point with the picture (spill.pictures_kept +1 on every rank), the hit after the
-                               eviction restores it from disk, reply == baseline (spill-pictures)
-  prerestart   seed R1 and MM and wait for both commits on every rank; their files go to --state (--pictures: P2, a
-               picture conversation, too, and postrestart restores it from disk after the restart)
-  drop         (server stopped) remove MM's manifest on rank 1, recorded in --state
-  postrestart  every rank recovered its points; R1 restores from disk, reply == base; missing-rank1: MM, whose
-               manifest rank 1 lost while stopped, is not restored (presence refused, or rank 1 holds fewer points),
-               reply == baseline (recomputed); no temporaries
-  prekill      seed K1 (committed); run --resolve-cmd (the PIDs, before K2); stream K2 and run --kill-cmd the moment
-               its write is queued and pending (spill.writes_pending > 0), or print KILL NOW
-  postkill     K1 restores from disk; K2 == baseline (from disk or recomputed; SKIP of the in-flight case when its
-               write was no longer pending at the kill); no temporaries left on either rank
-  floor        on an empty store with floor = free - --floor-margin-bytes, F1 (--floor-tokens, its estimated write
-               larger than the margin) is refused on every rank (spill.no_space, nothing committed, no new files); its
-               reply == baseline and memory still serves it
+    spill_check.py record --out spill-base.json
+    spill_check.py run --baseline spill-base.json --phase main --rank0-dir D --rank1-dir D \
+        --worker-metrics-url http://127.0.0.1:8101
+    ... restarts between prerestart/postrestart and prekill/postkill ...
+    spill_check.py drop --state S.json --rank1-dir D
+    spill_check.py estimate --baseline spill-base.json --item F1
 
-The rank directories are the HOST paths the engine's --spill-dir maps to on each node (the store makes
-native-spill-<compat>/rank<N>/ below them). --rank1-shell runs the file operations (list, corrupt, truncate, remove;
-see checklib.FSOPS) on the worker; --sudo runs them under sudo -n (the containers write as root).
-Counters: cache-tier's /health prompt_cache{..., spill[{rank, ...}, ...]} (or /metrics spill_<name>{rank="N"}), read
-per rank (checklib: spill.<name>.rank<N>, spill.<name> over the ranks). Stdlib only.
+Main checks: evict, corrupt-block, corrupt-small, truncate-block, truncate-small,
+remove-small, cancel, dual-restore, sizes, settled.  Every required counter is
+mandatory: a missing producer is a FAIL, not a fabricated zero or legacy alias.
 """
 import argparse
 import base64
@@ -71,12 +30,12 @@ import subprocess
 import zlib
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import checklib as C  # noqa: E402
 
 Q_SEED = "Summarize the text above in one sentence."
 Q_HIT = "List the three most frequent words in the text above."
-ITEM_TOKENS = 16000          # past --spill-min-tokens (8192 by default): the point at 14336 is written
+ITEM_TOKENS = 16000
 PHASES = {
     "main": ["E1", "CB", "CS", "TB", "TS", "RS", "X1", "D1", "D2", "P1"],
     "prerestart": ["R1", "MM", "P2"], "postrestart": ["R1", "MM", "P2"],
@@ -87,19 +46,15 @@ CHECK_ITEM = {"evict": "E1", "corrupt-block": "CB", "corrupt-small": "CS", "trun
               "truncate-small": "TS", "remove-small": "RS", "cancel": "X1", "dual-restore": "D1", "pictures": "P1"}
 MAIN_CHECKS = ["evict", "corrupt-block", "corrupt-small", "truncate-block", "truncate-small", "remove-small",
                "cancel", "dual-restore", "sizes", "settled"]
-# What one kept point writes on a rank (docs/port/dsv41-state.md): a 2048-token block of 1,822,720 B (890 B a
-# position) and the 6,684,672 B small state; the store's need adds the ids (4 B a token) and the manifest.
 BLOCK_TOKENS = 2048
 BYTES_PER_POSITION = 890
 SMALL_STATE_BYTES = 6684672
-KEEP_WINDOW = 128            # the native keep rule: the point sits at the last grid boundary <= prompt - window
+KEEP_WINDOW = 128
 DECODER = "DEC"
-FAIL_KEYS = ["spill.crc_errors", "spill.size_errors", "prompt_cache.restores_failed", "spill.presence_refused",
-             "spill.read_failed"]
+FAIL_FIELDS = ("spill_crc_failed_total", "spill_load_failed_total", "spill_load_unfit_total", "spill_write_failed_total")
 
 
 def items(a, sizes):
-    """{name: tokens}: every item any phase uses (the record holds them all), the sizes' Z<n> and the decoder."""
     it = {n: ITEM_TOKENS for ph in PHASES.values() for n in ph}
     it.update({"X1": a.cancel_tokens, "D1": a.dual_tokens, "D2": a.dual_tokens, "K2": a.kill_tokens,
                "F1": a.floor_tokens})
@@ -114,7 +69,6 @@ def doc(salt, name, tokens, seed):
 
 
 def png(w, h, pixel):
-    """A small PNG (stdlib), as tools/validate.py makes them."""
     raw = b"".join(b"\0" + b"".join(bytes(pixel(x, y)) for x in range(w)) for y in range(h))
 
     def chunk(t, d):
@@ -124,7 +78,6 @@ def png(w, h, pixel):
 
 
 def picture(name):
-    """P<n>'s picture: a disc whose colour and place depend on the name (two items never share one)."""
     k = sum(map(ord, name))
     col, cx = ((k * 37) % 256, (k * 91) % 256, (k * 53) % 256), 16 + k % 32
     img = png(64, 64, lambda x, y: col if (x - cx) ** 2 + (y - 32) ** 2 < 300 else (255, 255, 255))
@@ -132,7 +85,7 @@ def picture(name):
 
 
 def msgs(salt, name, tokens, seed, q):
-    if name.startswith("P"):     # a picture first, then the text: the kept point's cut lies after the picture
+    if name.startswith("P"):
         return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": picture(name)}},
                                              {"type": "text", "text": doc(salt, name, tokens, seed) + "\n\n" + q}]}]
     if name == DECODER:
@@ -142,7 +95,6 @@ def msgs(salt, name, tokens, seed, q):
 
 
 def estimate(tokens: int, bytes_per_position: int = BYTES_PER_POSITION, small: int = SMALL_STATE_BYTES) -> dict:
-    """The write a prompt of about `tokens` makes on each rank (store.zig keep's need, from an empty store)."""
     at = max(0, (tokens - KEEP_WINDOW) // BLOCK_TOKENS * BLOCK_TOKENS)
     blocks = at // BLOCK_TOKENS
     return {"tokens": tokens, "at": at, "blocks": blocks,
@@ -168,19 +120,26 @@ def rank_dir(a, r):
     return C.RankDir(d, getattr(a, f"rank{r}_shell"), a.sudo, r) if d else None
 
 
+def all_ranks(d, minimum=0):
+    return bool(d) and min(d.values()) >= minimum
+
+
+def rank_sum(d):
+    return sum(d.values())
+
+
 def drop(a) -> int:
-    """With the server stopped: remove MM's manifest on rank 1 (the files prerestart recorded in --state)."""
     st = load_state(a.state)
     files = (st.get("files", {}).get(a.item) or {}).get("1") or {}
-    man = sorted(p for p in files if C.kind_of(p) == "manifest")
+    sessions = sorted(p for p in files if C.kind_of(p) == "session")
     d = rank_dir(a, 1)
-    if d is None or not man:
-        C.log(f"drop: {'no --rank1-dir' if d is None else f'no manifest of {a.item} on rank 1 in {a.state}'}")
+    if d is None or not sessions:
+        C.log(f"drop: {'no --rank1-dir' if d is None else f'no session file of {a.item} on rank 1 in {a.state}'}")
         st["dropped"] = {"item": a.item, "error": "nothing to drop"}
         save_state(a.state, st)
         return 1
     try:
-        info = d.run("remove", path=man[-1])
+        info = d.run("remove", path=sessions[-1])
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
         C.log(f"drop: {e}")
         st["dropped"] = {"item": a.item, "error": str(e)}
@@ -188,7 +147,7 @@ def drop(a) -> int:
         return 1
     st["dropped"] = dict(info, item=a.item, rank=1, time=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     save_state(a.state, st)
-    C.log(f"drop: removed rank 1's {man[-1]} ({a.item})")
+    C.log(f"drop: removed rank 1's {sessions[-1]} ({a.item})")
     return 0
 
 
@@ -199,7 +158,6 @@ def estimate_cmd(a) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------- record
 def record(a) -> int:
     srv = C.Server(a.url, a.model, a.timeout, a.seed)
     if not srv.alive():
@@ -217,22 +175,21 @@ def record(a) -> int:
                           "hit": srv.chat(msgs(salt, name, tokens, a.seed, Q_HIT), a.max_tokens)}
         r = rows[name]["seed"]
         C.log(f"  {name}: " + (r.get("error") or f"prompt={r['prompt_tokens']} out={r['completion_tokens']} "
-                                                  f"sha={r['token_sha'][:12]}({r['token_sha_source']}) {r['seconds']}s"))
+                                                  f"sha={(r['token_sha'] or '')[:12]}({r['token_sha_source']}) {r['seconds']}s"))
     errors = [n for n, r in rows.items() if any("error" in x for x in r.values())]
     weak = [n for n, r in rows.items() if any(x.get("token_sha_source") != "server" for x in r.values() if "error" not in x)]
-    doc_ = {"meta": {"tool": "spill_check", "schema": 1, "salt": salt, "seed": a.seed, "model": a.model, "url": srv.url,
+    doc_ = {"meta": {"tool": "spill_check", "schema": 2, "salt": salt, "seed": a.seed, "model": a.model, "url": srv.url,
                      "max_tokens": a.max_tokens, "decoder_tokens": a.decoder_tokens, "items": its, "sizes": sizes,
                      "label": a.label, "weak": weak, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                      "health": srv.health()}, "rows": rows}
     with open(a.out, "w") as f:
         json.dump(doc_, f, indent=1, sort_keys=True)
     if weak:
-        C.log(f"WARNING: no tensorfold.token_sha for {weak}: the record is WEAK (run needs --allow-weak)")
+        C.log(f"ERROR: no full server token_sha256 for {weak}: a weak baseline cannot qualify")
     C.log(f"wrote {a.out}: {len(rows)} items, errors {errors}")
-    return 1 if errors else 0
+    return 1 if errors or weak else 0
 
 
-# ---------------------------------------------------------------------- run
 class Run:
     def __init__(self, a):
         self.a = a
@@ -249,6 +206,7 @@ class Run:
         if a.rank1_dir:
             self.ranks[1] = C.RankDir(a.rank1_dir, a.rank1_shell, a.sudo, 1)
         self.files = {}
+        self.before_files = {}
 
     def m(self, name, q):
         return msgs(self.salt, name, self.its[name], self.seed, q)
@@ -257,57 +215,60 @@ class Run:
         return self.srv.chat(self.m(name, Q_HIT), self.mt)
 
     def same(self, name, kind, row):
-        return C.same_reply(self.base["rows"][name][kind], row, self.a.allow_weak)
+        return C.same_reply(self.base["rows"][name][kind], row)
 
     def c(self):
         return self.srv.counters()
 
-    def wait_commit(self, before, n=1):
-        """Until every rank's writes_committed grew by n and no rank has a write pending (or the timeout); returns
-        {rank: delta} (the aggregate as rank "all" when the server reports none per rank), {} when it reports none."""
-        def per(c):
-            d = C.rank_deltas(before, c, "writes_committed")
-            if not d and "spill.writes_committed" in c:
-                d = {"all": C.delta(before, c, "spill.writes_committed")}
-            return d
+    def deltas(self, c0, c1, names):
+        return {name: C.rank_deltas(c0, c1, name) for name in names}
 
+    def wait_commit(self, before, n=1):
         def ok():
             c = self.c()
-            d = per(c)
-            return c if d and min(d.values()) >= n and not c.get("spill.writes_pending") else None
+            try:
+                d = C.rank_deltas(before, c, "spill_written_total")
+                pending = C.rank_values(c, "spill_writes_pending")
+            except C.TelemetryError:
+                return None
+            return c if d and min(d.values()) >= n and pending and max(pending.values()) == 0 else None
         got = C.wait_until(ok, self.a.commit_timeout, 0.5)
-        return per(got or self.c())
+        return C.rank_deltas(before, got, "spill_written_total") if got else {}
 
     def seed_item(self, name):
-        """Send the item's seed request (== baseline), wait for its point, note its new files on every rank."""
         before = {r: d.list() for r, d in self.ranks.items()}
+        self.before_files[name] = before
         c0 = self.c()
         row = self.srv.chat(self.m(name, Q_SEED), self.mt)
         ok, detail = self.same(name, "seed", row)
         committed = self.wait_commit(c0)
         self.files[name] = {r: d.new_files(before[r]) for r, d in self.ranks.items()}
-        nf = {r: len(f) for r, f in self.files[name].items()}
-        self.rc.check(f"seed {name} == baseline", ok, f"{detail}; committed per rank {committed or 'not reported'}; "
-                      f"new files {nf}", row=row, committed=committed)
-        if name.startswith("P"):     # a picture point: the tier counts it as one with pictures on every rank
-            c1 = self.c()
-            pk = C.rank_deltas(c0, c1, "pictures_kept")
-            if not pk and "spill.pictures_kept" in c1:
-                pk = {"all": C.delta(c0, c1, "spill.pictures_kept")}
-            self.rc.check(f"seed {name} kept with its picture", bool(pk) and min(pk.values()) >= 1,
-                          f"pictures_kept per rank {pk}" if pk else "the server reports no spill.pictures_kept (an "
-                          "engine without spill-pictures?)", pictures_kept=pk)
+        entries = C.rank_deltas(c0, self.c(), "spill_entries") if self.files[name] and any(self.files[name].values()) else {}
+        self.rc.check(f"seed {name} == baseline", ok and all_ranks(committed, 1),
+                      f"{detail}; committed={committed or 'none'}; entries={entries}; "
+                      f"files={ {r: len(f) for r, f in self.files[name].items()} }",
+                      row=row, committed=committed, entries=entries)
         return committed
 
+    def ensure_disk(self, names):
+        ev = self.evict()
+        self.rc.doc.setdefault("eviction", ev)
+        for name in names:
+            missing = {r: len(self.files.get(name, {}).get(r) or {}) for r in self.ranks}
+            if not all_ranks(missing, 1):
+                self.rc.add(f"seed {name} persisted", "FAIL", f"no disk session file after seed: {missing}",
+                            files=self.files.get(name, {}))
+        return ev
+
     def committed_everywhere(self, committed):
-        return bool(committed) and min(committed.values()) >= 1
+        return all_ranks(committed, 1)
 
     def evict(self, exclude_fill=0):
-        """Fillers (own salts) until every kept state older than them is evicted (LRU), or --max-fillers."""
         c0 = self.c()
-        entries = c0.get("prompt_cache.entries")
-        target = int(entries) if entries is not None else None
+        ram = C.rank_values(c0, "session_ram_entries")
+        target = min(ram.values()) if ram else None
         sent = 0
+        evicted = {}
         while sent < self.a.max_fillers:
             name = f"fill-{secrets.token_hex(4)}"
             r = self.srv.chat([{"role": "user", "content": doc(self.salt + "-f", name, self.a.filler_tokens, self.seed)
@@ -315,52 +276,49 @@ class Run:
             sent += 1
             if "error" in r:
                 C.log(f"  filler {sent}: {r['error']}")
-            d = C.delta(c0, self.c(), "prompt_cache.evicted")
-            if target is None:
-                if sent >= self.a.fillers:
-                    break
-            elif d is not None and d >= target:
+            c = self.c()
+            try:
+                evicted = C.rank_deltas(c0, c, "session_evictions_total")
+            except C.TelemetryError:
+                evicted = {}
                 break
-        d = C.delta(c0, self.c(), "prompt_cache.evicted")
-        C.log(f"  eviction: {sent} fillers of {self.a.filler_tokens} tokens, evicted +{d} (entries before: {entries})")
-        return {"fillers": sent, "evicted": d, "entries_before": entries,
-                "complete": target is None or (d is not None and d >= target)}
-
-    def files_of(self, name, rank, kind):
-        f = self.files.get(name, {}).get(rank) or {}
-        cands = sorted(p for p in f if C.kind_of(p) == kind)
-        return cands[-1] if cands else None
+            if target is not None and target >= 0 and all_ranks(evicted, target):
+                break
+        complete = target is None or all_ranks(evicted, target)
+        C.wait_until(lambda: (lambda p: p and max(p.values()) == 0)(C.rank_values(self.c(), "spill_writes_pending")),
+                     self.a.commit_timeout, 0.2)
+        C.log(f"  eviction: {sent} fillers of {self.a.filler_tokens} tokens, evicted {evicted} (RAM entries before: {ram})")
+        return {"fillers": sent, "evicted": evicted, "ram_entries_before": ram, "complete": complete}
 
     def disk_hit(self, name, check, extra=None):
-        """Hit `name`: it must come from disk and equal the baseline."""
         c0 = self.c()
         row = self.hit(name)
         c1 = self.c()
         ok, detail = self.same(name, "hit", row)
-        d = C.deltas(c0, c1, ["prompt_cache.disk_hits_committed", "prompt_cache.restored_tokens",
-                              "prompt_cache.memory_hits", "prompt_cache.restore_wait_ns"] + FAIL_KEYS)
-        dh = d["prompt_cache.disk_hits_committed"]
-        if dh is None:
-            return self.rc.add(check, "FAIL", "the server reports no prompt_cache.disk_hits_committed", row=row)
-        from_disk = dh >= 1 and (d["prompt_cache.restored_tokens"] or 0) > 0
-        why = [] if from_disk else [f"not from disk (disk_hits_committed +{dh}, memory_hits "
-                                    f"+{d['prompt_cache.memory_hits']}: eviction incomplete? raise --max-fillers)"]
+        try:
+            d = self.deltas(c0, c1, ["spill_loaded_total", "spill_loaded_tokens_total", "spill_loaded_bytes_total"] + list(FAIL_FIELDS))
+        except C.TelemetryError as e:
+            return self.rc.add(check, "FAIL", f"missing required spill counter: {e}", row=row)
+        loaded = d["spill_loaded_total"]
+        tokens = d["spill_loaded_tokens_total"]
+        from_disk = all_ranks(loaded, 1) and all_ranks(tokens, 1)
+        why = [] if from_disk else [f"not a logical disk restore (loaded={loaded}, tokens={tokens})"]
         if not ok:
             why.append(detail)
-        self.rc.check(check, from_disk and ok, "; ".join(why) or f"from disk ({d['prompt_cache.restored_tokens']} "
-                      f"tokens, cached {row.get('cached_tokens')}), {detail}", row=row, deltas=d, **(extra or {}))
+        self.rc.check(check, from_disk and ok, "; ".join(why) or
+                      f"restored from disk (loaded={loaded}, tokens={tokens}), {detail}",
+                      row=row, deltas=d, **(extra or {}))
         return from_disk and ok
 
     def fault(self, check, name, rank, kind, op):
-        """Damage `name`'s file of `kind` on `rank` (op corrupt|truncate|remove), then hit: refused, recomputed."""
         d_ = self.ranks.get(rank)
         if d_ is None:
             return self.rc.add(check, "SKIP", f"no directory for rank {rank} (--rank{rank}-dir)")
-        path = self.files_of(name, rank, kind)
-        if path is None:
-            return self.rc.add(check, "SKIP" if not self.files.get(name, {}).get(rank) else "FAIL",
-                               f"no {kind} file of {name} found on rank {rank} (files: "
-                               f"{sorted(self.files.get(name, {}).get(rank) or {})[:8]})")
+        files = self.files.get(name, {}).get(rank) or {}
+        sessions = sorted(p for p in files if C.kind_of(p) == "session")
+        if not sessions:
+            return self.rc.add(check, "FAIL", f"no session file of {name} on rank {rank} (files: {sorted(files)[:8]})")
+        path = sessions[-1]
         try:
             info = d_.run(op, path=path)
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
@@ -369,59 +327,67 @@ class Run:
         row = self.hit(name)
         c1 = self.c()
         ok, detail = self.same(name, "hit", row)
-        d = C.deltas(c0, c1, ["prompt_cache.disk_hits_committed", "prompt_cache.restores_begun"] + FAIL_KEYS)
-        refused = sum(v or 0 for k, v in d.items() if k in FAIL_KEYS)
-        no_hit = (d["prompt_cache.disk_hits_committed"] or 0) == 0
-        good = ok and no_hit and refused >= 1
+        try:
+            d = self.deltas(c0, c1, ["spill_loaded_total"] + list(FAIL_FIELDS))
+        except C.TelemetryError as e:
+            return self.rc.add(check, "FAIL", f"missing required spill counter: {e}", row=row)
+        loaded = d["spill_loaded_total"]
+        fail_sum = sum(rank_sum(d[f]) for f in FAIL_FIELDS)
+        no_hit = not loaded or all(v == 0 for v in loaded.values())
+        good = ok and no_hit and fail_sum >= 1
         why = []
         if not no_hit:
-            why.append(f"a damaged point was restored (disk_hits_committed +{d['prompt_cache.disk_hits_committed']})")
-        if refused < 1:
-            why.append("no refusal/CRC/size/presence/failed counter moved")
+            why.append(f"a rejected point incremented loaded_total {loaded}")
+        if fail_sum < 1:
+            why.append("no classified failure counter moved")
         if not ok:
             why.append(detail)
-        self.rc.check(check, good, "; ".join(why) or f"{op} rank {rank} {path}: refused ({ {k: v for k, v in d.items() if v} }), "
-                      f"{detail}", fault=dict(info, rank=rank, op=op), row=row, deltas=d)
+        self.rc.check(check, good, "; ".join(why) or
+                      f"{op} rank {rank} {path}: classified failure ({ {k: v for k, v in d.items() if any(v.values())} }), {detail}",
+                      fault=dict(info, rank=rank, op=op), row=row, deltas=d)
 
     def cancel(self):
         name = "X1"
         c0 = self.c()
+        cancelled0 = C.sample(c0, "requests_finished_total", outcome="cancelled")
         ev = threading.Event()
         box = {}
         th = threading.Thread(target=lambda: box.update(row=self.srv.stream(self.m(name, Q_HIT), self.mt, cancel=ev)))
         th.start()
 
-        def begun():      # leave at the first sign of the restore: begun, active, or blocks still to read
+        def begun():
             c = self.c()
-            return (C.delta(c0, c, "prompt_cache.restores_begun") or 0) >= 1 \
-                or (c.get("prompt_cache.restores_active") or 0) >= 1 \
-                or (c.get("prompt_cache.restore_blocks_done") or 0) < (c.get("prompt_cache.restore_blocks_total") or 0) \
-                or not th.is_alive()
-        seen = C.wait_until(begun, self.a.cancel_wait, 0.01)
-        active = th.is_alive()
-        if active and self.a.cancel_delay:
+            active = C.rank_values(c, "spill_restores_active")
+            return (active and max(active.values()) >= 1) or not th.is_alive()
+        seen = C.wait_until(begun, self.a.cancel_wait, 0.02)
+        active_before = th.is_alive()
+        if active_before and self.a.cancel_delay:
             time.sleep(self.a.cancel_delay)
         ev.set()
         th.join(60)
-        settled = C.wait_until(lambda: (self.c().get("prompt_cache.restores_active", 0) == 0) or None, 120, 0.2)
+
+        def quiet():
+            c = self.c()
+            active = C.rank_values(c, "spill_restores_active")
+            return c if active is not None and active and max(active.values()) == 0 else None
+        settled = C.wait_until(quiet, 120, 0.2)
         alive = self.srv.alive()
         c1 = self.c()
-        d = C.deltas(c0, c1, ["prompt_cache.restores_cancelled", "prompt_cache.restores_begun",
-                              "prompt_cache.disk_hits_committed", "spill.staging_bytes"])
-        row = box.get("row") or {}
+        cancelled1 = C.sample(c1, "requests_finished_total", outcome="cancelled")
         again = self.hit(name)
         ok, detail = self.same(name, "hit", again)
-        data = dict(deltas=d, cancelled_row=row, again=again, restore_seen=bool(seen) and active,
-                    staging_bytes_after=c1.get("spill.staging_bytes"))
+        data = dict(cancelled_delta=cancelled1 - cancelled0, active_at_cancel_before=active_before,
+                    cancelled_row=box.get("row") or {}, again=again, restore_seen=bool(seen))
         if not alive or not settled:
-            return self.rc.add("cancel", "FAIL", f"server alive={alive}, restores still active={not settled}", **data)
+            return self.rc.add("cancel", "FAIL", f"server alive={alive}, restore still active={not settled}", **data)
         if not ok:
-            return self.rc.add("cancel", "FAIL", f"the request after the cancel: {detail}", **data)
-        if (d["prompt_cache.restores_cancelled"] or 0) < 1:
-            return self.rc.add("cancel", "SKIP", "not exercised: no restore was cancelled (it finished first, or none "
-                               f"began: restores_begun +{d['prompt_cache.restores_begun']}); raise --cancel-tokens", **data)
-        self.rc.add("cancel", "PASS", f"restore cancelled mid-flight (+{d['prompt_cache.restores_cancelled']}), nothing "
-                    f"left active, the same request again: {detail}", **data)
+            return self.rc.add("cancel", "FAIL", f"request after cancel: {detail}", **data)
+        if cancelled1 - cancelled0 < 1:
+            return self.rc.add("cancel", "FAIL", "cancelled engine request was not counted at its terminal transition", **data)
+        if not (active_before and box.get("row", {}).get("cancelled")):
+            return self.rc.add("cancel", "SKIP", "not exercised: restore finished before client cancellation", **data)
+        self.rc.add("cancel", "PASS", f"restore cancelled mid-flight, terminal cancellation +1, active back to 0; "
+                    f"the same request again: {detail}", **data)
 
     def dual(self):
         c0 = self.c()
@@ -435,23 +401,26 @@ class Run:
             restores_s = time.monotonic() - t0
             rd = dec.result()
         c1 = self.c()
-        d = C.deltas(c0, c1, ["prompt_cache.disk_hits_committed", "prompt_cache.restores_begun",
-                              "prompt_cache.restore_wait_max_ns"])
+        try:
+            loaded = C.rank_deltas(c0, c1, "spill_loaded_total")
+        except C.TelemetryError as e:
+            return self.rc.add("dual-restore", "FAIL", f"missing spill_loaded_total: {e}")
         ok1, d1 = self.same("D1", "hit", r1)
         ok2, d2 = self.same("D2", "hit", r2)
-        okd, dd = C.same_reply(self.base["rows"][DECODER]["seed"], rd, True)
-        both = (d["prompt_cache.disk_hits_committed"] or 0) >= 2
-        why = [] if both else [f"not both from disk (disk_hits_committed +{d['prompt_cache.disk_hits_committed']})"]
+        okd, dd = C.same_reply(self.base["rows"][DECODER]["seed"], rd)
+        both = all_ranks(loaded, 2)
+        why = [] if both else [f"not both logical disk restores (loaded={loaded})"]
         why += [f"D1: {d1}"] if not ok1 else []
         why += [f"D2: {d2}"] if not ok2 else []
         why += [f"decoder: {dd}"] if not okd else []
         gap = rd.get("max_gap")
         over = self.a.max_gap and gap is not None and gap > self.a.max_gap
         if over:
-            why.append(f"decoder's worst inter-token gap {gap}s > --max-gap {self.a.max_gap}")
+            why.append(f"decoder worst inter-token gap {gap}s > --max-gap {self.a.max_gap}")
         self.rc.check("dual-restore", not why, "; ".join(why) or
-                      f"both from disk in {restores_s:.2f}s while decoding; decoder == baseline ({dd}); its worst "
-                      f"inter-token gap {gap}s", d1=r1, d2=r2, decoder=rd, deltas=d, restores_seconds=round(restores_s, 3))
+                      f"both restored from disk in {restores_s:.2f}s while decoding; decoder == baseline ({dd}); "
+                      f"worst inter-token gap {gap}s", d1=r1, d2=r2, decoder=rd,
+                      loaded=loaded, restores_seconds=round(restores_s, 3))
 
     def sizes(self):
         names = [n for n in self.its if n.startswith("Z")]
@@ -462,31 +431,39 @@ class Run:
             c0 = self.c()
             row = self.srv.stream(self.m(n, Q_HIT), self.mt)
             c1 = self.c()
-            ok, detail = C.same_reply(self.base["rows"][n]["hit"], row, True)
-            dh = C.delta(c0, c1, "prompt_cache.disk_hits_committed")
+            ok, detail = C.same_reply(self.base["rows"][n]["hit"], row)
+            try:
+                loaded = C.rank_deltas(c0, c1, "spill_loaded_total")
+            except C.TelemetryError:
+                loaded = {}
             cold = self.base["rows"][n]["seed"].get("seconds")
+            from_disk = all_ranks(loaded, 1)
             out.append({"item": n, "tokens": self.its[n], "prompt_tokens": row.get("prompt_tokens"),
-                        "restore_ttft": row.get("ttft"), "baseline_cold_seconds": cold, "from_disk": bool(dh),
-                        "cached_tokens": row.get("cached_tokens"), "equal": ok,
-                        "restore_wait_ns": C.delta(c0, c1, "prompt_cache.restore_wait_ns")})
-            C.log(f"  {n}: ttft {row.get('ttft')}s from_disk={bool(dh)} (baseline cold {cold}s) {detail}")
+                        "restore_ttft": row.get("ttft"), "baseline_cold_seconds": cold, "from_disk": from_disk,
+                        "cached_tokens": row.get("cached_tokens"), "equal": ok, "loaded": loaded})
+            C.log(f"  {n}: ttft {row.get('ttft')}s from_disk={from_disk} (baseline cold {cold}s) {detail}")
             if not ok:
                 bad.append(f"{n}: {detail}")
-            elif not dh and self.its[n] >= self.a.spill_min_tokens + 2048 + 128:
-                bad.append(f"{n}: not from disk")
+            elif not from_disk and self.its[n] >= self.a.spill_min_tokens + 2048 + 128:
+                bad.append(f"{n}: not restored from disk (loaded={loaded})")
         self.rc.check("sizes", not bad, "; ".join(bad) or f"{len(names)} sizes restored, replies equal", sizes=out)
 
     def settled(self):
         def ok():
             c = self.c()
-            return c if not c.get("prompt_cache.restores_active") and not c.get("prompt_cache.parked") \
-                and not c.get("spill.writes_pending") else None
+            try:
+                active = C.rank_values(c, "spill_restores_active")
+                pending = C.rank_values(c, "spill_writes_pending")
+            except C.TelemetryError:
+                return None
+            return c if active and pending and max(active.values()) == 0 and max(pending.values()) == 0 else None
         c = C.wait_until(ok, 120, 0.5)
         cc = c or self.c()
+        active = C.rank_values(cc, "spill_restores_active")
+        pending = C.rank_values(cc, "spill_writes_pending")
         self.rc.check("settled", bool(c) and self.srv.alive(),
-                      f"restores_active={cc.get('prompt_cache.restores_active')} parked={cc.get('prompt_cache.parked')} "
-                      f"writes_pending={cc.get('spill.writes_pending')} staging_bytes={cc.get('spill.staging_bytes')} "
-                      f"staging_peak={cc.get('spill.staging_peak')}")
+                      f"restores_active={active}, writes_pending={pending}",
+                      restores_active=active, writes_pending=pending)
 
     def temporaries(self, check):
         found = {}
@@ -500,7 +477,6 @@ class Run:
         n = sum(len(v) for v in found.values())
         self.rc.check(check, n == 0, f"temporaries per rank: { {r: len(v) for r, v in found.items()} }", temporaries=found)
 
-    # ------------------------------------------------------------------ phases
     def go(self) -> int:
         a = self.a
         if not self.srv.wait_healthy(a.health_timeout):
@@ -508,12 +484,20 @@ class Run:
             return self.rc.finish(a.receipt)
         c0 = self.c()
         self.rc.doc["counters_before"] = c0
-        if "prompt_cache.disk_lookups" not in c0 and "spill.points" not in c0:
-            self.rc.add("tier on", "FAIL", "the server reports no disk tier (no prompt_cache.disk_lookups or spill.*): "
-                        "started without --spill-dir/--spill-gib?")
+        if 1 not in c0.sources:
+            self.rc.add("rank endpoints", "FAIL", "rank 1 endpoint is required (--worker-metrics-url); rank-local "
+                        "spill cannot be inferred from head")
+            return self.rc.finish(a.receipt)
+        try:
+            C.require_group(c0, "spill", ranks=(0, 1))
+        except C.TelemetryError as e:
+            self.rc.add("spill tier", "FAIL", str(e))
             return self.rc.finish(a.receipt)
         getattr(self, "phase_" + a.phase)()
-        self.rc.doc["counters_after"] = self.c()
+        try:
+            self.rc.doc["counters_after"] = self.c()
+        except C.TelemetryError as e:
+            self.rc.add("final counters", "FAIL", str(e))
         self.rc.doc["files"] = self.files
         return self.rc.finish(a.receipt, a.strict)
 
@@ -530,7 +514,7 @@ class Run:
         ev = self.evict()
         self.rc.doc["eviction"] = ev
         if not ev["complete"]:
-            C.log("WARNING: eviction incomplete: hits may come from memory (raise --max-fillers or --filler-tokens)")
+            C.log("WARNING: eviction incomplete: disk hits may still be memory hits")
         r_corrupt = a.fault_rank if a.fault_rank is not None else 0
         r_trunc = a.fault_rank if a.fault_rank is not None else (1 if 1 in self.ranks else 0)
         for chk in checks:
@@ -538,15 +522,15 @@ class Run:
                 if chk == "evict":
                     self.disk_hit("E1", "evict", {"eviction": ev})
                 elif chk == "corrupt-block":
-                    self.fault(chk, "CB", r_corrupt, "block", "corrupt")
+                    self.fault(chk, "CB", r_corrupt, "session", "corrupt")
                 elif chk == "corrupt-small":
-                    self.fault(chk, "CS", r_corrupt, "small", "corrupt")
+                    self.fault(chk, "CS", r_corrupt, "session", "corrupt")
                 elif chk == "truncate-block":
-                    self.fault(chk, "TB", r_trunc, "block", "truncate")
+                    self.fault(chk, "TB", r_trunc, "session", "truncate")
                 elif chk == "truncate-small":
-                    self.fault(chk, "TS", r_trunc, "small", "truncate")
+                    self.fault(chk, "TS", r_trunc, "session", "truncate")
                 elif chk == "remove-small":
-                    self.fault(chk, "RS", 1 if 1 in self.ranks else 0, "small", "remove")
+                    self.fault(chk, "RS", 1 if 1 in self.ranks else 0, "session", "remove")
                 elif chk == "pictures":
                     self.disk_hit("P1", "pictures", {"eviction": ev})
                 elif chk == "cancel":
@@ -559,7 +543,7 @@ class Run:
                     self.settled()
                 else:
                     self.rc.add(chk, "FAIL", "unknown check")
-            except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
+            except Exception as e:  # noqa: BLE001
                 self.rc.add(chk, "FAIL", f"{type(e).__name__}: {e}")
 
     def phase_prerestart(self):
@@ -567,60 +551,63 @@ class Run:
         names = ("R1", "MM", "P2") if self.a.pictures else ("R1", "MM")
         for n in names:
             self.seed_item(n)
+        self.ensure_disk(names)
         st["files"] = {n: {str(r): f for r, f in self.files.get(n, {}).items()} for n in names}
         st.pop("dropped", None)
         save_state(self.a.state, st)
-        C.log("prerestart: R1 and MM committed; now stop.sh, then `drop` (rank 1 loses MM's manifest), then start.sh, "
-              "then --phase postrestart")
+        C.log("prerestart: seeded; stop.sh, then drop, then start.sh, then --phase postrestart")
 
     def phase_postrestart(self):
         c = self.c()
-        rp = C.rank_values(c, "recovered_points") or ({"all": c["spill.recovered_points"]}
-                                                       if "spill.recovered_points" in c else {})
-        self.rc.check("recovered points", bool(rp) and min(rp.values()) >= 1,
-                      f"recovered_points per rank {rp or 'not reported'}")
+        recovered = C.rank_values(c, "spill_recovery_total", outcome="recovered")
+        self.rc.check("recovered points", all_ranks(recovered, 1),
+                      f"spill_recovery_total{{outcome=recovered}} per rank {recovered or 'not reported'}")
         self.disk_hit("R1", "restart")
         if self.a.pictures:
             if "P2" in (load_state(self.a.state).get("files") or {}):
                 self.disk_hit("P2", "restart: picture point restores")
             else:
-                self.rc.add("restart: picture point restores", "FAIL", f"no P2 in --state {self.a.state}: run "
-                            "prerestart with --pictures too")
+                self.rc.add("restart: picture point restores", "FAIL",
+                            f"no P2 in --state {self.a.state}: run prerestart with --pictures too")
         self.missing_rank1()
         self.temporaries("no temporaries after a clean restart")
 
     def missing_rank1(self):
-        """MM's manifest was removed on rank 1 while the server was stopped: rank 1 recovered without the point, so the
-        all-rank presence check must refuse it and the reply be recomputed."""
         st = load_state(self.a.state)
         dr = st.get("dropped") or {}
         if dr.get("item") != "MM" or "error" in dr or "path" not in dr:
-            return self.rc.add("missing-rank1", "SKIP", f"rank 1's manifest of MM was not removed while stopped "
-                               f"(--state {self.a.state}: {dr or 'no drop recorded'}; run `spill_check.py drop`)")
+            return self.rc.add("missing-rank1", "SKIP", f"rank 1 file was not removed while stopped "
+                               f"(--state {self.a.state}: {dr or 'no drop recorded'})")
         c0 = self.c()
         row = self.hit("MM")
         c1 = self.c()
         ok, detail = self.same("MM", "hit", row)
-        d = C.deltas(c0, c1, ["prompt_cache.disk_hits_committed", "prompt_cache.restores_begun"] + FAIL_KEYS)
-        pts = C.rank_values(c1, "points")
-        fewer = len(pts) >= 2 and pts.get(1, 0) < pts.get(0, 0)
-        refused = sum(v or 0 for k, v in d.items() if k in FAIL_KEYS)
-        no_hit = (d["prompt_cache.disk_hits_committed"] or 0) == 0
+        try:
+            d = self.deltas(c0, c1, ["spill_loaded_total", "spill_entries"] + list(FAIL_FIELDS))
+        except C.TelemetryError as e:
+            return self.rc.add("missing-rank1", "FAIL", f"missing required spill counter: {e}", row=row)
+        loaded = d["spill_loaded_total"]
+        fail_sum = sum(rank_sum(d[f]) for f in FAIL_FIELDS)
+        no_hit = not loaded or all(v == 0 for v in loaded.values())
+        entries = C.rank_values(c1, "spill_entries")
+        fewer = len(entries) >= 2 and entries.get(1, 0) < entries.get(0, 0)
         why = []
         if not no_hit:
-            why.append(f"restored from disk though rank 1 lacks it (disk_hits_committed +{d['prompt_cache.disk_hits_committed']})")
-        if refused < 1 and not fewer:
-            why.append(f"no evidence rank 1 lacks it (no presence_refused/failed counter moved; points per rank {pts})")
+            why.append(f"restored though rank 1 lacked the file (loaded={loaded})")
+        if fail_sum < 1 and not fewer:
+            why.append(f"no classified failure or entry-count evidence (entries={entries})")
         if not ok:
             why.append(detail)
-        self.rc.check("missing-rank1", not why, "; ".join(why) or f"not restored (refused {refused}, points per rank "
-                      f"{pts}), {detail}", dropped=dr, row=row, deltas=d)
+        self.rc.check("missing-rank1", not why, "; ".join(why) or
+                      f"not restored (failures={fail_sum}, entries={entries}), {detail}",
+                      dropped=dr, row=row, deltas=d)
 
     def phase_prekill(self):
         a = self.a
         st = load_state(a.state)
         self.seed_item("K1")
-        if a.resolve_cmd:       # the PIDs, before K2: the kill must come while K2's write is still queued
+        self.ensure_disk(["K1"])
+        if a.resolve_cmd:
             p = subprocess.run(a.resolve_cmd, shell=True, capture_output=True, text=True, timeout=120)
             if not self.rc.check("kill: PIDs resolved", p.returncode == 0,
                                  f"{a.resolve_cmd!r} exit {p.returncode} {(p.stdout + p.stderr).strip()[-200:]}"):
@@ -630,16 +617,14 @@ class Run:
         th = threading.Thread(target=lambda: box.update(row=self.srv.stream(self.m("K2", Q_SEED), self.mt)))
         th.start()
 
-        def queued():         # K2's write queued and not yet published on some rank
+        def queued():
             c = self.c()
-            q = C.delta(c0, c, "spill.writes_queued")
-            return c if (q or 0) >= 1 and (c.get("spill.writes_pending") or 0) > 0 else None
+            pending = C.rank_values(c, "spill_writes_pending")
+            return c if pending and max(pending.values()) > 0 else None
         hit = C.wait_until(lambda: queued() or (None if th.is_alive() else "done"), a.commit_timeout, 0.01)
         at_kill = hit if isinstance(hit, dict) else self.c()
-        pending = at_kill.get("spill.writes_pending")
-        kinfo = {"writes_pending_at_kill": pending, "writes_pending_per_rank": C.rank_values(at_kill, "writes_pending"),
-                 "committed_k2_before_kill": C.rank_deltas(c0, at_kill, "writes_committed"),
-                 "reply_done_before_kill": not th.is_alive()}
+        pending = C.rank_values(at_kill, "spill_writes_pending")
+        kinfo = {"writes_pending_at_kill": pending, "reply_done_before_kill": not th.is_alive()}
         if a.kill_cmd:
             p = subprocess.run(a.kill_cmd, shell=True, capture_output=True, text=True, timeout=120)
             self.rc.check("kill", p.returncode == 0, f"{a.kill_cmd!r} exit {p.returncode} "
@@ -650,30 +635,30 @@ class Run:
         st["prekill"] = kinfo
         save_state(a.state, st)
         self.rc.doc["prekill"] = kinfo
-        if not pending:
-            C.log("prekill: K2's write was no longer pending at the kill (postkill reports the in-flight case as SKIP)")
 
     def phase_postkill(self):
         st = load_state(self.a.state)
         c = self.c()
-        self.rc.doc["recovery"] = {k: C.rank_values(c, k) or c.get("spill." + k)
-                                   for k in ("recovered_points", "dropped_temporaries", "points")}
+        recovered = C.rank_values(c, "spill_recovery_total", outcome="recovered")
+        self.rc.doc["recovery"] = recovered
         self.disk_hit("K1", "kill: committed point restores")
         c0 = self.c()
         row = self.hit("K2")
         ok, detail = self.same("K2", "hit", row)
-        dh = C.delta(c0, self.c(), "prompt_cache.disk_hits_committed")
+        try:
+            loaded = C.rank_deltas(c0, self.c(), "spill_loaded_total")
+        except C.TelemetryError:
+            loaded = {}
         pk = st.get("prekill") or {}
         name = "kill: in-flight point hits or misses safely"
-        how = f"{'from disk' if dh else 'recomputed'}; {detail}"
+        how = f"{'from disk' if all_ranks(loaded, 1) else 'recomputed'}; {detail}"
         if not ok:
             self.rc.add(name, "FAIL", how, row=row, prekill=pk)
-        elif not pk.get("writes_pending_at_kill"):
-            self.rc.add(name, "SKIP", f"reply equal ({how}), but K2's write was not pending at the kill "
-                        f"({pk or 'no prekill state in --state'}): the queued-write case was not exercised",
+        elif not pk.get("writes_pending_at_kill") or max(pk["writes_pending_at_kill"].values()) == 0:
+            self.rc.add(name, "SKIP", f"reply equal ({how}), but no write was pending at the kill ({pk or 'no state'})",
                         row=row, prekill=pk)
         else:
-            self.rc.add(name, "PASS", f"killed with {pk['writes_pending_at_kill']} write(s) pending; {how}",
+            self.rc.add(name, "PASS", f"killed with pending writes {pk['writes_pending_at_kill']}; {how}",
                         row=row, prekill=pk)
         self.temporaries("no temporaries after recovery")
 
@@ -682,31 +667,30 @@ class Run:
         est = estimate(int(self.its["F1"]), a.bytes_per_position, a.small_state_bytes)
         self.rc.doc["floor_estimate"] = dict(est, margin_bytes=a.floor_margin_bytes)
         if a.floor_margin_bytes and est["need_bytes"] <= a.floor_margin_bytes:
-            self.rc.add("floor: sizing", "FAIL", f"F1's estimated write ({est['need_bytes']} B) is not above the margin "
-                        f"left under free disk ({a.floor_margin_bytes} B): the floor would admit it; raise "
-                        "--floor-tokens in the record or lower the margin", estimate=est)
+            self.rc.add("floor: sizing", "FAIL", f"F1 estimate {est['need_bytes']} B is not above margin "
+                        f"{a.floor_margin_bytes} B", estimate=est)
         c0 = self.c()
         before = {r: d.list() for r, d in self.ranks.items()}
         row = self.srv.chat(self.m("F1", Q_SEED), self.mt)
         ok, detail = self.same("F1", "seed", row)
-        C.wait_until(lambda: not self.c().get("spill.writes_pending"), self.a.commit_timeout, 0.5)
-        time.sleep(1)
+        self.evict()
+        C.wait_until(lambda: (lambda p: p and max(p.values()) == 0)(C.rank_values(self.c(), "spill_writes_pending")),
+                     a.commit_timeout, 0.5)
+        time.sleep(0.3)
         c1 = self.c()
-        d = C.deltas(c0, c1, ["spill.no_space", "spill.writes_committed", "spill.stored_bytes"])
-        ns, wc = C.rank_deltas(c0, c1, "no_space"), C.rank_deltas(c0, c1, "writes_committed")
-        new = {r: [p for p in d_.new_files(before[r]) if C.kind_of(p) in ("manifest", "block", "small")]
-               for r, d_ in self.ranks.items()}
-        if ns:
-            refused = min(ns.values()) >= 1 and max(wc.values() or [0]) == 0
-        else:
-            refused = (d["spill.no_space"] or 0) >= 1 and (d["spill.writes_committed"] or 0) == 0
+        try:
+            written = C.rank_deltas(c0, c1, "spill_written_total")
+            failed = C.rank_deltas(c0, c1, "spill_write_failed_total")
+            stored = C.rank_deltas(c0, c1, "spill_stored_bytes")
+        except C.TelemetryError as e:
+            return self.rc.add("floor", "FAIL", f"missing required spill counter: {e}", row=row)
+        new = {r: [p for p in d_.new_files(before[r]) if C.kind_of(p) == "session"] for r, d_ in self.ranks.items()}
+        refused = all_ranks(failed, 1) and all_ranks(written, 0) and all_ranks(stored, 0)
         nothing = not any(new.values())
         self.rc.check("floor", refused and nothing and ok,
-                      f"no_space per rank {ns or d['spill.no_space']}, committed per rank {wc or d['spill.writes_committed']}, "
-                      f"new files { {r: len(v) for r, v in new.items()} }, free per rank "
-                      f"{C.rank_values(c1, 'disk_free_bytes') or c1.get('spill.disk_free_bytes')}, estimated need "
-                      f"{est['need_bytes']} B, margin {a.floor_margin_bytes or '?'} B; {detail}",
-                      row=row, deltas=d, no_space=ns, committed=wc, estimate=est)
+                      f"write_failed={failed}, written={written}, stored={stored}, new_files={ {r: len(v) for r, v in new.items()} }, "
+                      f"estimated need {est['need_bytes']} B, margin {a.floor_margin_bytes or '?'} B; {detail}",
+                      row=row, write_failed=failed, written=written, stored=stored, estimate=est)
         r2 = self.hit("F1")
         ok2, d2 = self.same("F1", "hit", r2)
         self.rc.check("floor: memory still serves", ok2, d2, row=r2)
@@ -722,53 +706,50 @@ def main() -> int:
         p.add_argument("--label", default="")
     r = sub.choices["record"]
     r.add_argument("--out", required=True)
-    r.add_argument("--salt", help="default: random (a cold record even on a warm server)")
+    r.add_argument("--salt")
     r.add_argument("--seed", type=int, default=1234)
     r.add_argument("--max-tokens", type=int, default=48)
-    r.add_argument("--decoder-tokens", type=int, default=400, help="the decoding stream of dual-restore")
-    r.add_argument("--cancel-tokens", type=int, default=500000, help="X1: long enough that its restore can be cut "
-                                                                     "(~0.45 GB from NVMe)")
+    r.add_argument("--decoder-tokens", type=int, default=400)
+    r.add_argument("--cancel-tokens", type=int, default=500000)
     r.add_argument("--dual-tokens", type=int, default=40000)
-    r.add_argument("--kill-tokens", type=int, default=200000, help="K2: a write long enough to be killed in flight")
-    r.add_argument("--floor-tokens", type=int, default=200000, help="F1: its write (~0.18 GB on DSV4.1) must exceed the "
-                                                                    "floor suite's margin")
-    r.add_argument("--sizes", default="16000,40000,100000", help="sizes check items (e.g. add 260000)")
+    r.add_argument("--kill-tokens", type=int, default=200000)
+    r.add_argument("--floor-tokens", type=int, default=200000)
+    r.add_argument("--sizes", default="16000,40000,100000")
     u = sub.choices["run"]
     u.add_argument("--baseline", required=True)
     u.add_argument("--phase", required=True, choices=sorted(PHASES))
-    u.add_argument("--receipt", help="write the receipt JSON here")
-    u.add_argument("--checks", help=f"main only, comma list (default all: {','.join(MAIN_CHECKS)})")
+    u.add_argument("--receipt")
+    u.add_argument("--checks")
     u.add_argument("--rank0-dir")
     u.add_argument("--rank1-dir")
     u.add_argument("--rank0-shell", default="")
-    u.add_argument("--rank1-shell", default="", help='e.g. "ssh gx10-b" (empty: rank 1 directory is local)')
-    u.add_argument("--sudo", action="store_true", help="file operations under sudo -n")
-    u.add_argument("--fault-rank", type=int, choices=(0, 1), help="corrupt and truncate on this rank (default: corrupt "
-                                                                    "0, truncate 1)")
+    u.add_argument("--rank1-shell", default="")
+    u.add_argument("--sudo", action="store_true")
+    u.add_argument("--fault-rank", type=int, choices=(0, 1))
     u.add_argument("--max-fillers", type=int, default=120)
-    u.add_argument("--fillers", type=int, default=24, help="when the server reports no prompt_cache.evicted")
+    u.add_argument("--fillers", type=int, default=24)
     u.add_argument("--filler-tokens", type=int, default=32000)
     u.add_argument("--commit-timeout", type=float, default=300)
     u.add_argument("--health-timeout", type=float, default=900)
-    u.add_argument("--cancel-wait", type=float, default=120, help="seconds to see the restore begin")
-    u.add_argument("--cancel-delay", type=float, default=0, help="seconds after it began before leaving")
-    u.add_argument("--max-gap", type=float, default=0, help="fail dual-restore above this decoder gap (0: report)")
-    u.add_argument("--spill-min-tokens", type=int, default=8192, help="the server's, for the sizes check")
-    u.add_argument("--kill-cmd", help="prekill: the command that kills both ranks (kill -9 by PID)")
-    u.add_argument("--resolve-cmd", help="prekill: run before K2 (resolve the PIDs, so the kill is one step)")
-    u.add_argument("--state", help="prerestart/postrestart/prekill/postkill: the file the phases pass on")
-    u.add_argument("--floor-margin-bytes", type=int, default=0, help="floor: free disk - floor (F1 must need more)")
-    u.add_argument("--pictures", action="store_true", help="prerestart/postrestart: a picture conversation (P2) too")
-    u.add_argument("--allow-weak", action="store_true")
-    u.add_argument("--strict", action="store_true", help="a SKIP fails too")
-    for p in (u, sub.add_parser("estimate", help="F1's (or --item's) estimated write per rank, from the record")):
-        p.add_argument("--bytes-per-position", type=int, default=BYTES_PER_POSITION)
-        p.add_argument("--small-state-bytes", type=int, default=SMALL_STATE_BYTES)
-    e = sub.choices["estimate"]
+    u.add_argument("--cancel-wait", type=float, default=120)
+    u.add_argument("--cancel-delay", type=float, default=0)
+    u.add_argument("--max-gap", type=float, default=0)
+    u.add_argument("--spill-min-tokens", type=int, default=8192)
+    u.add_argument("--kill-cmd")
+    u.add_argument("--resolve-cmd")
+    u.add_argument("--state")
+    u.add_argument("--floor-margin-bytes", type=int, default=0)
+    u.add_argument("--pictures", action="store_true")
+    u.add_argument("--bytes-per-position", type=int, default=BYTES_PER_POSITION)
+    u.add_argument("--small-state-bytes", type=int, default=SMALL_STATE_BYTES)
+    u.add_argument("--strict", action="store_true")
+    e = sub.add_parser("estimate")
     e.add_argument("--baseline", required=True)
     e.add_argument("--item", default="F1")
-    e.add_argument("--bytes", action="store_true", help="print only the need in bytes")
-    d = sub.add_parser("drop", help="(server stopped) remove MM's manifest on rank 1, recorded in --state")
+    e.add_argument("--bytes", action="store_true")
+    e.add_argument("--bytes-per-position", type=int, default=BYTES_PER_POSITION)
+    e.add_argument("--small-state-bytes", type=int, default=SMALL_STATE_BYTES)
+    d = sub.add_parser("drop")
     d.add_argument("--state", required=True)
     d.add_argument("--item", default="MM")
     d.add_argument("--rank1-dir", required=True)

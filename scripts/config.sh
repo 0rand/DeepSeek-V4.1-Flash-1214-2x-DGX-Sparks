@@ -92,7 +92,8 @@ EXPERT_TOPP="${EXPERT_TOPP-0.85}"
 IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
-SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
+SESSION_SLOTS="${SESSION_SLOTS:-1}"
+SESSION_RAM_MIB="${SESSION_RAM_MIB:-25}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -220,6 +221,20 @@ LOG_MAX_SIZE="${LOG_MAX_SIZE-100m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
+# Independent read-only telemetry; never forward TF_METRICS_* through the shared engine environment.
+TF_METRICS_HOST="${TF_METRICS_HOST:-127.0.0.1}"
+TF_METRICS_PORT="${TF_METRICS_PORT:-8101}"
+VISION_METRICS_HOST="${VISION_METRICS_HOST:-127.0.0.1}"
+VISION_METRICS_PORT="${VISION_METRICS_PORT:-18951}"
+METRICS_KEY_FILE="${METRICS_KEY_FILE:-$STATE_DIR/metrics-key}"
+TF_METRICS_KEY_FILE="${TF_METRICS_KEY_FILE:-$METRICS_KEY_FILE}"
+VISION_METRICS_KEY_FILE="${VISION_METRICS_KEY_FILE:-$METRICS_KEY_FILE}"
+TENSORFOLD_PHASE_METRICS="${TENSORFOLD_PHASE_METRICS:-1}"
+METRICS_KEY_IN_CONTAINER=/run/secrets/tensorfold-metrics-key
+# Only this disposable worker copy is removed on stop; the operator's source key is retained.
+WORKER_METRICS_KEY_DIR="\$HOME/.local/state/dsv41-tensorfold/metrics-$CONTAINER_NAME"
+WORKER_METRICS_KEY_COPY="$WORKER_METRICS_KEY_DIR/key"
+
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
@@ -261,6 +276,7 @@ dsv41_engine_env() {
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=0"
     "TF_DSV41_SESSIONS=$SESSIONS"
+    "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_DISK=/sessions"
     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
@@ -318,6 +334,7 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  [[ -z "${TF_DSV41_BOOT_MEASURED:-}" ]] || _out+=("TF_DSV41_BOOT_MEASURED=$TF_DSV41_BOOT_MEASURED")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   _out+=(
     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
@@ -361,6 +378,7 @@ dsv41_engine_env() {
   [[ -z "${ADAPT_BYPASS:-}" ]] || _out+=("TF_DSV41_ADAPT_BYPASS=$ADAPT_BYPASS")
   [[ -z "${TF_DSV41_DIAG:-}" ]] || _out+=("TF_DSV41_DIAG=$TF_DSV41_DIAG")
   [[ -z "${TF_DSV41_WIN_PROF:-}" ]] || _out+=("TF_DSV41_WIN_PROF=$TF_DSV41_WIN_PROF")
+  _out+=("TENSORFOLD_PHASE_METRICS=$TENSORFOLD_PHASE_METRICS")
   [[ -z "${TF_DSV41_PHASES:-}" ]] || _out+=("TF_DSV41_PHASES=$TF_DSV41_PHASES")
   [[ -z "${TF_DSV41_PROMPT_PROF:-}" ]] || _out+=("TF_DSV41_PROMPT_PROF=$TF_DSV41_PROMPT_PROF")
   [[ -z "$L2PF_SITE_MASK" ]] || _out+=("TF_DSV41_L2PF_SITE_MASK=$L2PF_SITE_MASK")
@@ -449,9 +467,32 @@ model_fingerprint() {
   fi
 }
 
+vision_assets_fingerprint() {
+  python3 -c '
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+if not files:
+    raise SystemExit("vision Python assets missing")
+h = hashlib.sha256()
+for path in files:
+    h.update(path.relative_to(root).as_posix().encode() + b"\0")
+    h.update(hashlib.sha256(path.read_bytes()).digest())
+print(h.hexdigest())
+' "$_cfg_root/tools/vision"
+}
+
+metrics_key_identity() {
+  # File identity, not a credential digest: key contents never enter prepared markers or logs.
+  local path=$1
+  printf '%s:' "$(readlink -m "$path")"
+  if [[ -e "$path" ]]; then stat -Lc '%d:%i:%a:%s:%y:%z' "$path"; else printf 'missing\n'; fi
+}
+
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
-  local f
+  local f vision_code
+  vision_code=$(vision_assets_fingerprint) || return 1
   f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
      "model=$MODEL_DIR@$(model_fingerprint)"
@@ -464,7 +505,15 @@ prepared_state() {
      "pool=$POOL_TOKENS"
      "kv_split=$KV_SPLIT"
      "parallel=$PARALLEL"
+     "sessions=$SESSIONS:$SESSION_SLOTS:$SESSION_DISK_GIB:$SESSION_RAM_MIB"
      "drafts=$DRAFTS"
+     "phase_metrics=$TENSORFOLD_PHASE_METRICS"
+     "worker_metrics=$TF_METRICS_HOST:$TF_METRICS_PORT"
+     "worker_metrics_key=$(metrics_key_identity "$TF_METRICS_KEY_FILE")"
+     "vision=$VISION:$VISION_ON_WORKER:$VISION_ADDR:$VISION_PORT:$VISION_MAX_IMAGES:$VISION_MAX_ROWS"
+     "vision_metrics=$VISION_METRICS_HOST:$VISION_METRICS_PORT"
+     "vision_metrics_key=$(metrics_key_identity "$VISION_METRICS_KEY_FILE")"
+     "vision_code=$vision_code"
      "w=$(worker_host 1)")
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)
 }
@@ -487,4 +536,59 @@ api_key_ensure() {
 api_header_file() {
   local h="$STATE_DIR/curl-auth-header"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(head -n 1 "$API_KEY_FILE" | sed 's/^[^:]*: *//')" > "$h" ) && echo "$h"
+}
+
+# ---------------------------------------------------------------- metrics-only keys
+metrics_settings_validate() {
+  local name
+  for name in TF_METRICS_PORT VISION_METRICS_PORT; do
+    [[ "${!name}" =~ ^[0-9]{1,5}$ ]] && (( 10#${!name} <= 65535 )) ||
+      die "$name must be an integer in 0..65535"
+    printf -v "$name" '%d' "$((10#${!name}))"
+  done
+  [[ "$CONTAINER_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid container name for metrics ownership"
+  python3 -c 'import ipaddress,sys
+for host in sys.argv[1:]:
+    ipaddress.ip_address("127.0.0.1" if host == "localhost" else host)
+' "$TF_METRICS_HOST" "$VISION_METRICS_HOST" || die "metrics hosts must be numeric IP addresses or localhost"
+}
+
+metrics_key_validate() {
+  local path=$1 other
+  python3 -c 'import os,stat,sys
+p = sys.argv[1]
+try:
+    s = os.stat(p)
+    if not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600:
+        raise ValueError("must be a regular mode-600 file")
+    with open(p, "rb") as f:
+        raw = f.read(259)
+    token = raw.rstrip(b"\r\n")
+    if len(raw) > 258 or not 1 <= len(token) <= 256 or any(c <= 32 or c >= 127 for c in token):
+        raise ValueError("must contain 1..256 printable non-space ASCII bytes")
+except (OSError, ValueError) as e:
+    raise SystemExit("invalid metrics key file: " + str(e))
+' "$path" || die "cannot use metrics key file $path"
+  for other in "$API_KEY_FILE" "$STATE_DIR/rank-secret"; do
+    [[ "$(readlink -m "$path")" != "$(readlink -m "$other")" ]] ||
+      die "metrics key file must be separate from API and TP keys"
+    if [[ -f "$other" ]] && cmp -s "$path" "$other"; then
+      die "metrics credentials must not reuse API or TP credentials"
+    fi
+  done
+}
+
+metrics_keys_ensure() {
+  local path
+  for path in "$@"; do
+    if [[ ! -e "$path" ]]; then
+      [[ "$path" == "$METRICS_KEY_FILE" ]] || die "metrics key override does not exist: $path"
+      mkdir -p "$(dirname "$path")"
+      ( umask 077; set -o noclobber
+        python3 -c 'import secrets; print("tf-metrics-" + secrets.token_urlsafe(32))' > "$path" ) ||
+        die "could not create metrics key file $path"
+      log "Generated a metrics-only key in $path (mode 600)"
+    fi
+    metrics_key_validate "$path"
+  done
 }

@@ -1,0 +1,57 @@
+# Collector runs outside the inference containers. These loopback addresses are local management tunnels:
+# head localhost:8888 -> rank0 API, localhost:8101 -> rank1 loopback, localhost:18951 -> vision loopback.
+# Do not replace them with public API addresses while API_KEY=0. Enable existing head API auth or use
+# route-aware authenticated management ingress first; this file never enables --metrics-open.
+# Install the distinct head API credential and metrics-only credential as private collector-side files.
+# Worker and vision share the metrics-only credential by default; change only the relevant credentials_file
+# if TF_METRICS_KEY_FILE and VISION_METRICS_KEY_FILE deliberately differ. Never use the TP rank secret.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+rule_files:
+  - tensorfold.rules.yml
+  - tensorfold.alerts.yml
+scrape_configs:
+  - job_name: tensorfold-api
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/tensorfold-api-key
+    body_size_limit: 8MB
+    sample_limit: 20000
+    label_limit: 20
+    static_configs:
+      - targets: ['127.0.0.1:8888']
+        labels:
+          cluster: dsv41-spark
+          node: DragonCave
+          component: head
+  - job_name: tensorfold-rank
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/tensorfold-metrics-key
+    body_size_limit: 8MB
+    sample_limit: 20000
+    label_limit: 20
+    static_configs:
+      - targets: ['127.0.0.1:8101']
+        labels:
+          cluster: dsv41-spark
+          node: DragonForce
+          component: worker
+  - job_name: tensorfold-vision
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/tensorfold-metrics-key
+    body_size_limit: 8MB
+    sample_limit: 20000
+    label_limit: 20
+    static_configs:
+      - targets: ['127.0.0.1:18951']
+        labels:
+          cluster: dsv41-spark
+          node: DragonCave
+          component: vision

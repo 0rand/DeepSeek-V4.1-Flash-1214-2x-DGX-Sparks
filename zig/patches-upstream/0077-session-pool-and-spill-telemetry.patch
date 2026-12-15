@@ -1,0 +1,1359 @@
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0b..729f0c47 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -18,6 +18,7 @@ const PageStore = @import("pagestore.zig").PageStore;
+ const pool_mod = @import("pool.zig");
+ const Family = pool_mod.Family;
+ const Digest = @import("prefix.zig").Digest;
++const metrics = @import("session_metrics.zig");
+ 
+ pub const ReadSink = disk_pages.ReadSink;
+ pub const ownedIn = disk_pages.ownedIn;
+@@ -149,6 +150,19 @@ pub const Disk = struct {
+     newest: u32 = none,
+     used: u64 = 0,
+     stats: Stats = .{},
++    metrics: metrics.State,
++
++    pub fn telemetrySnapshot(d: *Disk) metrics.Spill {
++        return d.metrics.snapshot();
++    }
++
++    pub fn recordLogicalRestore(d: *Disk, tokens: usize) void {
++        d.metrics.logicalRestore(tokens);
++    }
++
++    pub fn recordLoadUnfit(d: *Disk) void {
++        d.metrics.loadUnfit();
++    }
+ 
+     pub fn open(gpa: std.mem.Allocator, io: Io, opts: Options) !*Disk {
+         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
+@@ -161,7 +175,7 @@ pub const Disk = struct {
+         const dir = try root.createDirPathOpen(io, sub, .{ .open_options = .{ .iterate = true }, .permissions = @import("disk_namespace.zig").private });
+         errdefer dir.close(io);
+         try @import("disk_namespace.zig").prepare(dir, io, opts.fresh_start);
+-        d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = dir, .staging = try Staging.init(gpa, io, @max(2, opts.staging), up(opts.chunk)), .lanes = undefined };
++        d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = dir, .staging = try Staging.init(gpa, io, @max(2, opts.staging), up(opts.chunk)), .lanes = undefined, .metrics = .init(io, opts.budget) };
+         errdefer d.staging.deinit();
+         d.lanes = try Lanes.start(gpa, io, &d.staging, @max(1, opts.lanes));
+         return d;
+@@ -232,6 +246,9 @@ pub const Disk = struct {
+     /// Writes an entry's file streamed (the pump copies pages to staging, lanes hash and write); returns its bytes.
+     pub fn writeFile(d: *Disk, src: *const WriteSrc) !u64 {
+         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
++        const started = Io.Clock.awake.now(d.io).toNanoseconds();
++        var committed = false;
++        defer d.metrics.endWrite(started, committed);
+         var lay = try d.plan(src);
+         defer lay.deinit(d.gpa);
+         var tb: [48]u8 = undefined;
+@@ -278,6 +295,8 @@ pub const Disk = struct {
+         if (!f.direct) _ = linux.fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+         if (linux.errno(linux.renameat(d.dir.handle, tmp, d.dir.handle, fileName(src.key, "tfs", &fb))) != .SUCCESS) return error.RenameFailed;
+         ok = true;
++        committed = true;
++        d.metrics.committed(lay.head.total);
+         return lay.head.total;
+     }
+ 
+@@ -291,15 +310,22 @@ pub const Disk = struct {
+         const hb = try d.staging.get();
+         defer d.staging.put(hb);
+         const buf = d.staging.buf(hb);
+-        try lanes_mod.preadAll(fd, buf[0..4096], 0);
++        try lanes_mod.preadAll(fd, buf[0..4096], 0, &d.metrics.read_bytes);
+         const hn = std.mem.readInt(u32, buf[12..16], .little);
+         if (up(hn) > buf.len) return error.BadHeader;
+-        if (hn > 4096) try lanes_mod.preadAll(fd, buf[4096..up(hn)], 4096);
++        if (hn > 4096) try lanes_mod.preadAll(fd, buf[4096..up(hn)], 4096, &d.metrics.read_bytes);
+         return Layout.decode(d.gpa, buf[0..up(hn)], d.staging.size);
+     }
+ 
+     /// Reads pages [lo, hi) of one restore file into the sink, each chunk checked first; blobs too when want_blobs.
+     pub fn readFile(d: *Disk, ext: Extent, sink: *const ReadSink, want_blobs: bool) !?Restored {
++        return d.readFileInner(ext, sink, want_blobs) catch |err| {
++            d.metrics.loadError(err);
++            return err;
++        };
++    }
++
++    fn readFileInner(d: *Disk, ext: Extent, sink: *const ReadSink, want_blobs: bool) !?Restored {
+         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
+         var nb: [48]u8 = undefined;
+         const f = try d.openFile(fileName(ext.key, "tfs", &nb), false);
+@@ -316,6 +342,7 @@ pub const Disk = struct {
+         }
+         var op = try Op.init(d.gpa, d.io, &d.staging);
+         defer op.deinit();
++        op.read_bytes = &d.metrics.read_bytes;
+         // a failed restore still owns finished reads' staging: give each back, or the next pump waits for it forever
+         errdefer while (op.next()) |j| d.staging.put(j.staging);
+         // (segment, chunk) jobs; the pump keeps at most staging - 1 in flight (one buffer for the header path)
+@@ -370,7 +397,7 @@ pub const Disk = struct {
+                 @memcpy(@constCast(b.bytes)[@as(u64, jb.chunk) * s.chunk ..][0..data.len], data);
+                 continue;
+             }
+-            try d.drain(s, jb.chunk, data, ext, sink);
++            try disk_pages.drain(s, jb.chunk, data, ext, sink);
+         }
+         try op.wait();
+         if (!f.direct) _ = linux.fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+@@ -382,31 +409,6 @@ pub const Disk = struct {
+         return .{ .blobs = try out.toOwnedSlice(d.gpa) };
+     }
+ 
+-    /// A checked pool chunk's pages that fall in [lo, hi) into the sink's pages.
+-    fn drain(d: *Disk, s: *const Seg, chunk: u32, data: []const u8, ext: Extent, sink: *const ReadSink) !void {
+-        _ = d;
+-        const fam = sink.families[s.family];
+-        const pb: u32 = @intCast(fam.pageBytes(sink.page));
+-        const kpp = s.chunk / pb;
+-        const skip = ownedIn(fam, sink, ext.first_page, ext.lo);
+-        const end = ownedIn(fam, sink, ext.first_page, ext.hi);
+-        const a = @max(chunk * kpp, skip);
+-        const b = @min(chunk * kpp + @as(u32, @intCast(data.len / pb)), end);
+-        if (a >= b) return;
+-        var list: [512]u32 = undefined;
+-        var n: u32 = 0;
+-        var j = a;
+-        while (j < b) : (j += 1) {
+-            list[n] = sink.pages[s.family][logicalOf(fam, sink, ext.first_page, j)];
+-            n += 1;
+-            if (n == list.len or j + 1 == b) {
+-                const first = j + 1 - n;
+-                try sink.store.write(s.family, list[0..n], data[(first - chunk * kpp) * pb ..][0 .. n * pb]);
+-                n = 0;
+-            }
+-        }
+-    }
+-
+     /// Records a written file in the index (round thread, at the plan's point); its base gains a dependent.
+     pub fn register(d: *Disk, src: *const WriteSrc, size: u64) !u32 {
+         const id = try d.add(src.key, src.base, src.tag, src.kind, src.pos, src.first_page, src.npages, size, @import("disk_charge.zig").charge(src, d.opts.world, size));
+@@ -422,15 +424,26 @@ pub const Disk = struct {
+             r.base = bi;
+             r.depth = d.recs.items[bi].depth + 1;
+         }
+-        const id: u32 = if (d.free_recs.pop()) |i| i else blk: {
++        const previous = d.by_key.get(key);
++        const old_size = if (previous) |i| d.recs.items[i].size else 0;
++        if (previous == null) try d.by_key.ensureUnusedCapacity(d.gpa, 1);
++        if (previous) |i| {
++            const old = &d.recs.items[i];
++            r.refs = old.refs;
++            if (old.base != none) d.recs.items[old.base].refs -= 1;
++            d.unlink(i);
++            d.used -= old.charge;
++        }
++        const id: u32 = previous orelse (if (d.free_recs.pop()) |i| i else blk: {
+             try d.recs.append(d.gpa, undefined);
+             break :blk @intCast(d.recs.items.len - 1);
+-        };
+-        try d.by_key.put(d.gpa, key, id);
++        });
++        d.by_key.putAssumeCapacity(key, id);
+         if (r.base != none) d.recs.items[r.base].refs += 1;
+         d.recs.items[id] = r;
+         d.link(id);
+         d.used += charge;
++        d.metrics.census(d.used, old_size, size, previous != null, true);
+         return id;
+     }
+ 
+@@ -449,6 +462,7 @@ pub const Disk = struct {
+     /// Indexes the directory on restart: drops .tmp and bad files, keeps other versions' unread, bases before deltas.
+     pub fn scan(d: *Disk, out: *std.ArrayList(Found)) !void {
+         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
++        defer d.metrics.maintenance(d.dir);
+         var it = d.dir.iterate();
+         var nb: [48]u8 = undefined;
+         while (try it.next(d.io)) |ent| {
+@@ -462,6 +476,7 @@ pub const Disk = struct {
+             }
+             if (!std.mem.endsWith(u8, name, ".tfs")) continue;
+             const f = d.found(name) catch |err| {
++                d.metrics.recovery(if (err == error.UnsupportedSessionVersion or err == error.Foreign) .rejected else .invalid, err == error.ChecksumMismatch);
+                 @import("disk_refuse.zig").refused(d, name, err);
+                 continue;
+             };
+@@ -475,6 +490,7 @@ pub const Disk = struct {
+             const base: ?Digest = if (f.head.hasBase()) f.head.base else null;
+             if (base != null and d.by_key.get(base.?) == null) {
+                 d.stats.bad += 1;
++                d.metrics.recovery(.rejected, false);
+                 var kb: [48]u8 = undefined;
+                 _ = linux.unlinkat(d.dir.handle, fileName(f.head.key, "tfs", &kb), 0);
+                 d.gpa.free(f.ids);
+@@ -483,6 +499,7 @@ pub const Disk = struct {
+             }
+             const charged = @import("disk_charge.zig").chargeHead(&f.head, f.size) catch {
+                 d.stats.bad += 1;
++                d.metrics.recovery(.invalid, false);
+                 var kb: [48]u8 = undefined;
+                 _ = linux.unlinkat(d.dir.handle, fileName(f.head.key, "tfs", &kb), 0);
+                 d.gpa.free(f.ids);
+@@ -490,6 +507,7 @@ pub const Disk = struct {
+                 continue;
+             };
+             _ = try d.add(f.head.key, base, f.head.tag, f.head.kind, f.head.pos, f.head.first_page, f.head.npages, f.size, charged);
++            d.metrics.recovery(.recovered, false);
+             i += 1;
+         }
+     }
+@@ -509,7 +527,7 @@ pub const Disk = struct {
+         if (seg.nbytes % 4 != 0 or h.pos < @as(u64, h.first_page) * h.page or seg.nbytes / 4 != h.pos - @as(u64, h.first_page) * h.page) return error.BadHeader;
+         const ids = try d.gpa.alloc(i32, seg.nbytes / 4);
+         errdefer d.gpa.free(ids);
+-        try disk_uring.readIds(d.gpa, &d.staging, f.fd, seg, lay.digests[seg.first_digest..], ids, d.opts.uring);
++        try disk_uring.readIds(d.gpa, &d.staging, f.fd, seg, lay.digests[seg.first_digest..], ids, d.opts.uring, &d.metrics.read_bytes);
+         return .{ .head = h, .size = st.size, .mtime = st.mtime.sec * std.time.ns_per_s + st.mtime.nsec, .ids = ids };
+     }
+ 
+@@ -568,6 +586,7 @@ pub const Disk = struct {
+         d.unlink(id);
+         _ = d.by_key.remove(key);
+         d.used -= r.charge;
++        d.metrics.census(d.used, r.size, 0, true, false);
+         r.live = false;
+         var nb: [48]u8 = undefined;
+         _ = linux.unlinkat(d.dir.handle, fileName(key, "tfs", &nb), 0);
+diff --git a/zig/src/sessions/disk_pages.zig b/zig/src/sessions/disk_pages.zig
+index aef9895e..c600b140 100644
+--- a/zig/src/sessions/disk_pages.zig
++++ b/zig/src/sessions/disk_pages.zig
+@@ -28,3 +28,27 @@ pub fn logicalOf(f: Family, sink: *const ReadSink, first: u32, j: u32) u32 {
+     const r0 = first + (sink.rank + w - first % w) % w; // the first owned logical page at or after first
+     return r0 + j * w;
+ }
++
++/// A checked pool chunk's pages that fall in [lo, hi) into the sink's pages.
++pub fn drain(s: *const @import("format.zig").Seg, chunk: u32, data: []const u8, ext: anytype, sink: *const ReadSink) !void {
++    const fam = sink.families[s.family];
++    const pb: u32 = @intCast(fam.pageBytes(sink.page));
++    const kpp = s.chunk / pb;
++    const skip = ownedIn(fam, sink, ext.first_page, ext.lo);
++    const end = ownedIn(fam, sink, ext.first_page, ext.hi);
++    const a = @max(chunk * kpp, skip);
++    const b = @min(chunk * kpp + @as(u32, @intCast(data.len / pb)), end);
++    if (a >= b) return;
++    var list: [512]u32 = undefined;
++    var n: u32 = 0;
++    var j = a;
++    while (j < b) : (j += 1) {
++        list[n] = sink.pages[s.family][logicalOf(fam, sink, ext.first_page, j)];
++        n += 1;
++        if (n == list.len or j + 1 == b) {
++            const first = j + 1 - n;
++            try sink.store.write(s.family, list[0..n], data[(first - chunk * kpp) * pb ..][0 .. n * pb]);
++            n = 0;
++        }
++    }
++}
+diff --git a/zig/src/sessions/disk_test.zig b/zig/src/sessions/disk_test.zig
+index bef7b7a1..804b7e46 100644
+--- a/zig/src/sessions/disk_test.zig
++++ b/zig/src/sessions/disk_test.zig
+@@ -84,6 +84,13 @@ fn roundTrip(world: u32, rank: u32) !void {
+     const size2 = try d.writeFile(&src2);
+     _ = try d.register(&src2, size2);
+     try testing.expect(size2 < size);
++    const written = d.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 2), written.entries);
++    try testing.expectEqual(size + size2, written.stored_bytes);
++    try testing.expectEqual(d.used, written.charged_bytes);
++    try testing.expectEqual(@as(u64, 2), written.written_total);
++    try testing.expectEqual(size + size2, written.written_bytes_total);
++    try testing.expectEqual(@as(u64, 2), written.write_seconds.count);
+     try testing.expectError(error.HasDependents, d.remove(@splat(1)));
+     // restore the delta onto other pages through its chain
+     const b = try p.newSlot(32 * 256);
+@@ -117,6 +124,11 @@ fn roundTrip(world: u32, rank: u32) !void {
+     try f.writePositionalAll(io, &one, 3 * 4096 + 100);
+     f.close(io);
+     try testing.expectError(error.ChecksumMismatch, d.readFile(ext.items[1], &sink, true));
++    const damaged = d.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 1), damaged.crc_failed_total);
++    try testing.expectEqual(@as(u64, 0), damaged.load_failed_total);
++    try testing.expect(damaged.loaded_bytes_total > 0);
++    try testing.expectEqual(@as(u64, 0), damaged.loaded_total);
+ }
+ 
+ test "whole and delta files round-trip bit for bit (replicated)" {
+@@ -221,6 +233,10 @@ test "split reconcile cleans temporary files and charges logical bytes matching
+         _ = try d.register(&src, sz);
+         expected_charge = d.used;
+         try testing.expect(expected_charge != sz);
++        const sampled = d.telemetrySnapshot();
++        try testing.expectEqual(sz, sampled.stored_bytes);
++        try testing.expectEqual(expected_charge, sampled.charged_bytes);
++        try testing.expectEqual(@as(u64, 1), sampled.entries);
+         const f = try d.dir.createFile(io, "interrupted.tmp", .{});
+         f.close(io);
+     }
+@@ -235,6 +251,14 @@ test "split reconcile cleans temporary files and charges logical bytes matching
+     try d2.scan(&found);
+     try testing.expectEqual(@as(usize, 1), found.items.len);
+     try testing.expectEqual(expected_charge, d2.used);
++    const recovered = d2.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 1), recovered.recovery_recovered_total);
++    try testing.expectEqual(found.items[0].size, recovered.stored_bytes);
++    try testing.expectEqual(expected_charge, recovered.charged_bytes);
++    try testing.expectEqual(@as(u64, 0), recovered.written_total);
++    try testing.expect(recovered.loaded_bytes_total > 0);
++    try testing.expect(recovered.disk_free_bytes != null);
++    try testing.expect(recovered.disk_free_sampled_at_ns > 0);
+ }
+ 
+ test "logical charge counts delta pages and bounded measure independently of blob and padded file bytes" {
+@@ -365,6 +389,7 @@ fn scanBackwards() !void {
+     try d.scan(&found);
+     try testing.expectEqual(@as(usize, 0), found.items.len);
+     try testing.expectEqual(@as(u64, 1), d.stats.bad);
++    try testing.expectEqual(@as(u64, 1), d.telemetrySnapshot().recovery_invalid_total);
+ }
+ 
+ // In a child: if found's `h.pos - first_page * page` is unchecked, a safe build panics and only this test fails
+@@ -402,6 +427,11 @@ test "a restart keeps an older format's file byte for byte and still deletes a d
+     try testing.expectEqual(@as(usize, 0), found.items.len);
+     try testing.expectEqual(@as(u64, 1), d.stats.old_format);
+     try testing.expectEqual(@as(u64, 1), d.stats.bad);
++    const refused = d.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 1), refused.recovery_rejected_total);
++    try testing.expectEqual(@as(u64, 1), refused.recovery_invalid_total);
++    try testing.expectEqual(@as(u64, 0), refused.entries);
++    try testing.expectEqual(@as(u64, 0), refused.load_failed_total);
+     var back: [4096]u8 = undefined;
+     try testing.expectEqualSlices(u8, &old, try d.dir.readFile(io, old_name, &back));
+     try testing.expectError(error.FileNotFound, d.dir.openFile(io, bad_name, .{}));
+diff --git a/zig/src/sessions/disk_uring.zig b/zig/src/sessions/disk_uring.zig
+index e9bd4e7b..8fe579c7 100644
+--- a/zig/src/sessions/disk_uring.zig
++++ b/zig/src/sessions/disk_uring.zig
+@@ -13,7 +13,7 @@ const DEPTH = 32; // in-flight chunks; 1 MiB staging slots put ~32 MiB in the de
+ pub const Span = struct { buf: []align(block) u8, off: u64 };
+ 
+ /// Reads every span through one io_uring; returns after the last byte lands. ReadFailed/ShortRead like lanes.preadAll.
+-pub fn readSpans(gpa: std.mem.Allocator, fd: linux.fd_t, spans: []Span) !void {
++pub fn readSpans(gpa: std.mem.Allocator, fd: linux.fd_t, spans: []Span, read_bytes: ?*std.atomic.Value(u64)) !void {
+     if (spans.len == 0) return;
+     if (@import("builtin").os.tag != .linux) return error.RingDisabled;
+     // Init failure is RingDisabled (readIds falls back); a non-pow2 batch is a valid ring, not a disabled one.
+@@ -38,6 +38,16 @@ pub fn readSpans(gpa: std.mem.Allocator, fd: linux.fd_t, spans: []Span) !void {
+     var done_count: usize = 0;
+     var in_flight: usize = 0;
+     var cqes: [DEPTH]linux.io_uring_cqe = undefined;
++    // Collect already-submitted reads on failure before dropping their buffers; partial I/O is still measured.
++    defer if (read_bytes) |counter| {
++        while (in_flight > 0) {
++            const n = ring.copy_cqes(cqes[0..], 1) catch break;
++            in_flight -|= n;
++            for (cqes[0..n]) |c| if (c.res > 0) {
++                _ = counter.fetchAdd(@intCast(c.res), .monotonic);
++            };
++        }
++    };
+     while (done_count < spans.len) {
+         // Fill the queue: pending spans only (a span in flight is not resubmitted).
+         var submitted: usize = 0;
+@@ -61,9 +71,13 @@ pub fn readSpans(gpa: std.mem.Allocator, fd: linux.fd_t, spans: []Span) !void {
+         in_flight += ring.submit() catch return error.ReadFailed;
+         // Wait for at least one completion, then drain everything ready.
+         const n = ring.copy_cqes(cqes[0..], 1) catch return error.ReadFailed;
++        // Account the whole completion batch before propagating any failed read in it.
++        if (read_bytes) |counter| for (cqes[0..n]) |c| {
++            if (c.res > 0) _ = counter.fetchAdd(@intCast(c.res), .monotonic);
++        };
++        if (n > in_flight) return error.ReadFailed;
++        in_flight -= n;
+         for (cqes[0..n]) |c| {
+-            if (in_flight == 0) return error.ReadFailed; // completions must never outrun submissions
+-            in_flight -= 1;
+             const idx: usize = @intCast(c.user_data);
+             if (c.res < 0) return error.ReadFailed;
+             if (c.res == 0) return error.ShortRead; // end of file with bytes still owed
+@@ -87,6 +101,7 @@ pub fn readIds(
+     digests: []const [32]u8,
+     ids: []i32,
+     uring: bool,
++    read_bytes: ?*std.atomic.Value(u64),
+ ) !void {
+     if (uring and seg.nchunks > 1) {
+         const slots = try gpa.alloc(u32, @min(seg.nchunks, staging.count));
+@@ -106,11 +121,11 @@ pub fn readIds(
+                 const c = seg.chunkAt(@intCast(ci + i));
+                 spans[i] = .{ .buf = staging.buf(slots[i])[0..c.span], .off = c.off };
+             }
+-            readSpans(gpa, fd, spans[0..batch]) catch |e| {
++            readSpans(gpa, fd, spans[0..batch], read_bytes) catch |e| {
+                 if (e != error.RingDisabled) return e;
+                 for (slots[0..got]) |sidx| staging.put(sidx);
+                 got = 0;
+-                return sequential(staging, fd, seg, digests, ids);
++                return sequential(staging, fd, seg, digests, ids, read_bytes);
+             };
+             for (0..batch) |i| {
+                 try verifyCopy(spans[i].buf, seg, digests[ci + i], ids, ci + i);
+@@ -119,7 +134,7 @@ pub fn readIds(
+         }
+         return;
+     }
+-    return sequential(staging, fd, seg, digests, ids);
++    return sequential(staging, fd, seg, digests, ids, read_bytes);
+ }
+ 
+ fn sequential(
+@@ -128,13 +143,14 @@ fn sequential(
+     seg: *const format.Seg,
+     digests: []const [32]u8,
+     ids: []i32,
++    read_bytes: ?*std.atomic.Value(u64),
+ ) !void {
+     const sb = try staging.get();
+     defer staging.put(sb);
+     const buf = staging.buf(sb);
+     for (0..seg.nchunks) |ci| {
+         const c = seg.chunkAt(@intCast(ci));
+-        try lanes_mod.preadAll(fd, buf[0..c.span], c.off);
++        try lanes_mod.preadAll(fd, buf[0..c.span], c.off, read_bytes);
+         try verifyCopy(buf, seg, digests[ci], ids, ci);
+     }
+ }
+@@ -182,7 +198,7 @@ test "readIds recovers a seg with more chunks than staging slots" {
+         defer staging.deinit();
+         const ids = try gpa.alloc(i32, seg.nbytes / 4);
+         defer gpa.free(ids);
+-        try readIds(gpa, &staging, fd, &seg, digests[0..], ids, uring);
++        try readIds(gpa, &staging, fd, &seg, digests[0..], ids, uring, null);
+         try std.testing.expectEqualSlices(u8, payload, std.mem.sliceAsBytes(ids));
+     }
+ }
+@@ -208,7 +224,7 @@ test "readSpans matches preadAll on a temp file" {
+         .{ .buf = b0, .off = 0 },
+         .{ .buf = b1, .off = 4 * block },
+     };
+-    try readSpans(gpa, fd, spans[0..]);
++    try readSpans(gpa, fd, spans[0..], null);
+     try std.testing.expectEqualSlices(u8, pattern[0 .. 2 * block], b0);
+     try std.testing.expectEqualSlices(u8, pattern[4 * block .. 5 * block], b1);
+ 
+@@ -218,11 +234,11 @@ test "readSpans matches preadAll on a temp file" {
+         .{ .buf = b0[block .. 2 * block], .off = 2 * block },
+         .{ .buf = b1, .off = 3 * block },
+     };
+-    try readSpans(gpa, fd, spans3[0..]);
++    try readSpans(gpa, fd, spans3[0..], null);
+     try std.testing.expectEqualSlices(u8, pattern[1 * block .. 3 * block], b0);
+     try std.testing.expectEqualSlices(u8, pattern[3 * block .. 4 * block], b1);
+ 
+     // end of file: the span asks past the end
+     var spans2 = [_]Span{.{ .buf = b0, .off = 4 * block }};
+-    try std.testing.expectError(error.ShortRead, readSpans(gpa, fd, spans2[0..]));
++    try std.testing.expectError(error.ShortRead, readSpans(gpa, fd, spans2[0..], null));
+ }
+diff --git a/zig/src/sessions/jobs.zig b/zig/src/sessions/jobs.zig
+index 49238f5f..718f9656 100644
+--- a/zig/src/sessions/jobs.zig
++++ b/zig/src/sessions/jobs.zig
+@@ -52,6 +52,7 @@ pub const Job = struct {
+     fn run(j: *Job, d: *Disk, io: Io) void {
+         j.state.store(.running, .release);
+         const t0 = Io.Clock.awake.now(io).toNanoseconds();
++        const restore_started: ?i96 = if (j.kind == .restore) d.metrics.beginRestore() else null;
+         j.err = switch (j.kind) {
+             .park => if (d.writeFile(&j.src)) |n| blk: {
+                 j.size = n;
+@@ -60,6 +61,8 @@ pub const Job = struct {
+             .restore => j.restore(d),
+         };
+         j.elapsed_ns = @intCast(Io.Clock.awake.now(io).toNanoseconds() - t0);
++        if (restore_started) |start| d.metrics.endRestore(start);
++        if (j.kind == .park) d.metrics.pendingWrite(false);
+         j.state.store(if (j.err == null) .done else .failed, .release);
+     }
+ 
+@@ -69,7 +72,10 @@ pub const Job = struct {
+             const r = d.readFile(e, &j.sink, last) catch |err| return err;
+             if (last) j.restored = r;
+         }
+-        j.sink.store.publish() catch |err| return err;
++        j.sink.store.publish() catch |err| {
++            d.metrics.loadError(err);
++            return err;
++        };
+         return null;
+     }
+ };
+@@ -109,7 +115,12 @@ pub const Runner = struct {
+     }
+ 
+     pub fn submit(r: *Runner, j: *Job) !void {
+-        if (r.thread == null) return j.run(r.disk, r.io);
++        if (r.thread == null) {
++            if (j.kind == .park) r.disk.metrics.pendingWrite(true);
++            j.run(r.disk, r.io);
++            r.disk.metrics.maintenance(r.disk.dir);
++            return;
++        }
+         r.mutex.lockUncancelable(r.io);
+         defer r.mutex.unlock(r.io);
+         if (r.head == r.queue.items.len) {
+@@ -117,6 +128,7 @@ pub const Runner = struct {
+             r.head = 0;
+         }
+         try r.queue.append(r.gpa, j);
++        if (j.kind == .park) r.disk.metrics.pendingWrite(true);
+         r.work.signal(r.io);
+     }
+ 
+@@ -138,6 +150,7 @@ pub const Runner = struct {
+                 break :blk r.queue.items[r.head - 1];
+             };
+             j.run(r.disk, r.io);
++            r.disk.metrics.maintenance(r.disk.dir);
+             r.mutex.lockUncancelable(r.io);
+             r.finished.broadcast(r.io);
+             r.mutex.unlock(r.io);
+diff --git a/zig/src/sessions/lanes.zig b/zig/src/sessions/lanes.zig
+index 410443cc..c791ecab 100644
+--- a/zig/src/sessions/lanes.zig
++++ b/zig/src/sessions/lanes.zig
+@@ -109,6 +109,7 @@ pub const Op = struct {
+     gpa: std.mem.Allocator,
+     /// write jobs hand their staging back themselves
+     staging: *Staging,
++    read_bytes: ?*std.atomic.Value(u64) = null,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: Io, staging: *Staging) !Op {
+         var o: Op = .{ .io = io, .gpa = gpa, .staging = staging };
+@@ -250,7 +251,7 @@ pub const Lanes = struct {
+                 _ = l.io_ns.fetchAdd(@intCast(std.Io.Clock.awake.now(l.io).toNanoseconds() - t0), .monotonic);
+             },
+             .read => {
+-                preadAll(j.fd, b[0..j.span], j.off) catch |e| return e;
++                preadAll(j.fd, b[0..j.span], j.off, j.op.read_bytes) catch |e| return e;
+                 const t1 = std.Io.Clock.awake.now(l.io).toNanoseconds();
+                 _ = l.io_ns.fetchAdd(@intCast(t1 - t0), .monotonic);
+                 var d: [32]u8 = undefined;
+@@ -278,7 +279,7 @@ pub fn pwriteAll(fd: linux.fd_t, data: []const u8, off: u64) !void {
+     }
+ }
+ 
+-pub fn preadAll(fd: linux.fd_t, out: []u8, off: u64) !void {
++pub fn preadAll(fd: linux.fd_t, out: []u8, off: u64, read_bytes: ?*std.atomic.Value(u64)) !void {
+     var done: usize = 0;
+     while (done < out.len) {
+         const rc = linux.pread(fd, out[done..].ptr, out.len - done, @intCast(off + done));
+@@ -288,6 +289,7 @@ pub fn preadAll(fd: linux.fd_t, out: []u8, off: u64) !void {
+             else => return error.ReadFailed,
+         }
+         if (rc == 0) return error.ShortRead;
++        if (read_bytes) |counter| _ = counter.fetchAdd(rc, .monotonic);
+         done += rc;
+     }
+ }
+@@ -356,12 +358,12 @@ test "a span read past a restore file shortened under it stops with ShortRead, o
+         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+         const fd: linux.fd_t = @intCast(rc);
+         defer _ = linux.close(fd);
+-        try preadAll(fd, buf[0..block], 0);
++        try preadAll(fd, buf[0..block], 0, null);
+         try std.testing.expectEqualSlices(u8, data[0..block], buf[0..block]);
+         const f = try tmp.dir.openFile(io, "cut.tfs", .{ .mode = .read_write });
+         try f.setLength(io, cut);
+         f.close(io);
+-        try std.testing.expectError(error.ShortRead, preadAll(fd, buf[0 .. 2 * block], block));
++        try std.testing.expectError(error.ShortRead, preadAll(fd, buf[0 .. 2 * block], block, null));
+     }
+ }
+ 
+diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
+index 85ee2c48..cc3c3cc1 100644
+--- a/zig/src/sessions/pool.zig
++++ b/zig/src/sessions/pool.zig
+@@ -64,6 +64,24 @@ pub const Origin = struct {
+     pages: u32,
+ };
+ 
++/// Observational logical-token counts; residue arrays contain pages, with only [0, world) populated.
++pub const Census = struct {
++    capacity: u64,
++    free: u64,
++    available: u64,
++    reclaimable: u64,
++    promised: u64,
++    /// No contiguous physical run is required by this pool.
++    run: ?bool = null,
++    /// Tokens guaranteed to fit for any starting logical-page residue, excluding reservations.
++    run_tokens: u64,
++    world: u32,
++    free_by_residue: [max_world]u32 = @splat(0),
++    available_by_residue: [max_world]u32 = @splat(0),
++    reclaimable_by_residue: [max_world]u32 = @splat(0),
++    promised_by_residue: [max_world]u32 = @splat(0),
++};
++
+ /// One slot's page table: logical page i -> physical page; the device tables follow through the dirty range.
+ pub const Slot = struct {
+     pool: *Pool,
+@@ -257,6 +275,9 @@ pub const Pool = struct {
+     slot_refs: []u16,
+     /// pages held by something and by no slot (session entries alone): what parking can free
+     entry_only: u32 = 0,
++    entry_only_by_residue: [max_world]u32 = @splat(0),
++    replicated_page_bytes: u64 = 0,
++    split_page_bytes: u64 = 0,
+     slots: std.ArrayList(*Slot) = .empty,
+ 
+     pub fn init(gpa: std.mem.Allocator, layout: Layout, tokens: u64, world: u32, rank: u32) Error!Pool {
+@@ -281,6 +302,9 @@ pub const Pool = struct {
+             .refs = &.{},
+             .slot_refs = &.{},
+         };
++        for (layout.families) |f| {
++            if (f.split and world > 1) p.split_page_bytes += f.pageBytes(layout.page) else p.replicated_page_bytes += f.pageBytes(layout.page);
++        }
+         errdefer p.deinit();
+         for (0..world) |r| p.free[r] = try FreeSet.init(gpa, npages / world);
+         p.refs = try gpa.alloc(u16, npages);
+@@ -331,8 +355,14 @@ pub const Pool = struct {
+         p.slot_refs[pg] = s1;
+         const was = r0 > 0 and s0 == 0;
+         const now = r1 > 0 and s1 == 0;
+-        if (was and !now) p.entry_only -= 1;
+-        if (!was and now) p.entry_only += 1;
++        if (was and !now) {
++            p.entry_only -= 1;
++            p.entry_only_by_residue[pg % p.world] -= 1;
++        }
++        if (!was and now) {
++            p.entry_only += 1;
++            p.entry_only_by_residue[pg % p.world] += 1;
++        }
+     }
+ 
+     /// One holder lets go (slot: from a slot's table); the page returns to its free set when nobody holds it.
+@@ -423,6 +453,35 @@ pub const Pool = struct {
+     pub fn entryOnlyBytes(p: *const Pool) u64 {
+         return @as(u64, p.entry_only) * p.layout.pageBytes(p.world);
+     }
++
++    /// Unique entry-only physical bytes on this rank; unlike the policy's average, split residues are exact.
++    pub fn entryOnlyPhysicalBytes(p: *const Pool) u64 {
++        return @as(u64, p.entry_only) * p.replicated_page_bytes +
++            @as(u64, p.entry_only_by_residue[p.rank]) * p.split_page_bytes;
++    }
++
++    /// Read on the pool-owning thread: O(world), no page/entry scan and no admission ownership change.
++    pub fn census(p: *const Pool) Census {
++        var c: Census = .{
++            .capacity = @as(u64, p.npages) * p.page,
++            .free = 0,
++            .available = 0,
++            .reclaimable = @as(u64, p.entry_only) * p.page,
++            .promised = 0,
++            .run_tokens = @as(u64, p.available()) * p.page,
++            .world = p.world,
++        };
++        for (0..p.world) |r| {
++            c.free_by_residue[r] = p.free[r].count();
++            c.available_by_residue[r] = c.free_by_residue[r] -| p.reserved[r];
++            c.reclaimable_by_residue[r] = p.entry_only_by_residue[r];
++            c.promised_by_residue[r] = p.reserved[r];
++            c.free += @as(u64, c.free_by_residue[r]) * p.page;
++            c.available += @as(u64, c.available_by_residue[r]) * p.page;
++            c.promised += @as(u64, p.reserved[r]) * p.page;
++        }
++        return c;
++    }
+ };
+ 
+ test "residues, holders, quotas and the device tables" {
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa..fe6d9d7d 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -19,6 +19,7 @@ pub const restore = @import("restore.zig");
+ pub const store = @import("store.zig");
+ pub const Store = store.Store;
+ pub const reconcile_split = @import("reconcile_split.zig");
++pub const session_metrics = @import("session_metrics.zig");
+ 
+ test {
+     _ = @import("restore.zig");
+@@ -38,4 +39,6 @@ test {
+     _ = reconcile_split;
+     _ = @import("disk_test.zig");
+     _ = @import("store_test.zig");
++    _ = @import("store_telemetry_test.zig");
++    if (@import("builtin").os.tag == .linux) _ = @import("store_telemetry_linux_test.zig");
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 4bec3456..44279cf2 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -82,6 +82,10 @@ pub const Stats = struct {
+     dups: u64 = 0,
+     hits_ram: u64 = 0,
+     hits_disk: u64 = 0,
++    /// Full family resumes, after bounded state/history installation and rank agreement.
++    resumes_ram: u64 = 0,
++    resumes_nvme: u64 = 0,
++    evictions: u64 = 0,
+     parks: u64 = 0,
+     delta_parks: u64 = 0,
+     drops: u64 = 0,
+@@ -196,6 +200,8 @@ pub const Store = struct {
+     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
+     pub const save = @import("store_ram.zig").save;
+     pub const restoreRam = @import("store_ram.zig").restoreRam;
++    pub const telemetrySnapshot = @import("store_ram.zig").telemetrySnapshot;
++    pub const recordResume = @import("store_ram.zig").recordResume;
+ 
+     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.
+     pub fn historyOf(s: *Store, id: u32, given: ?[]const i32, out: []i32) !void {
+@@ -220,7 +226,10 @@ pub const Store = struct {
+         if (!e.extra.file) return error.NotOnDisk;
+         if (slot.len != 0) return error.SlotNotEmpty;
+         const over = slot.over;
+-        try slot.ensure(e.pos);
++        slot.ensure(e.pos) catch |err| {
++            if (err == error.PoolExhausted or err == error.PastCapacity) d.recordLoadUnfit();
++            return err;
++        };
+         errdefer {
+             _ = slot.truncate(0) catch unreachable;
+             slot.over = over;
+@@ -280,6 +289,7 @@ pub const Store = struct {
+         if (!e.ram or e.extra.job != null) return error.NotParkable;
+         if (e.extra.file and d.get(e.key) != null) {
+             try s.leaveRam(id);
++            s.stats.evictions += 1;
+             return null;
+         }
+         if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
+@@ -346,6 +356,7 @@ pub const Store = struct {
+                     for (m.items) |o| s.index.get(o).extra.covered_by = true;
+                 }
+                 try s.leaveRam(j.entry);
++                s.stats.evictions += 1;
+                 try s.trimDisk();
+                 return null;
+             },
+@@ -431,10 +442,12 @@ pub const Store = struct {
+     pub fn evict(s: *Store, id: u32) !?*Job {
+         const e = s.index.get(id);
+         if (e.extra.job != null) return null;
++        const ram = e.ram;
+         if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
+             const pos = e.pos;
+             const key = e.key;
+             try s.drop(id);
++            s.stats.evictions += @intFromBool(ram);
+             miss.note(s, pos, key, .not_kept);
+             s.stats.covered_drops += 1;
+             return null;
+@@ -445,6 +458,7 @@ pub const Store = struct {
+             return if (s.policy.async_io) j else null;
+         };
+         try s.drop(id);
++        s.stats.evictions += @intFromBool(ram);
+         return null;
+     }
+ 
+diff --git a/zig/src/sessions/store_failure_test.zig b/zig/src/sessions/store_failure_test.zig
+index 67333441..ae6f7c80 100644
+--- a/zig/src/sessions/store_failure_test.zig
++++ b/zig/src/sessions/store_failure_test.zig
+@@ -76,6 +76,19 @@ fn consistent(s: *sm.Store) !void {
+         live += 1;
+     };
+     try std.testing.expectEqual(count, live);
++    const snapshot = s.telemetrySnapshot();
++    try std.testing.expectEqual(@as(u64, count), snapshot.ram_entries);
++    try std.testing.expectEqual(bytes, snapshot.ram_bounded_bytes);
++    var physical: u64 = 0;
++    var reclaimable: u64 = 0;
++    for (s.pool.refs, s.pool.slot_refs, 0..) |refs, slots, pg| if (refs > 0 and slots == 0) {
++        reclaimable += s.pool.page;
++        for (s.pool.layout.families) |family| {
++            if (!family.split or s.pool.owns(@intCast(pg))) physical += family.pageBytes(s.pool.page);
++        }
++    };
++    try std.testing.expectEqual(physical, snapshot.ram_kv_bytes);
++    try std.testing.expectEqual(reclaimable, s.pool.census().reclaimable);
+ }
+ fn saveFailure(existing: bool, trim: bool, offset: usize) !bool {
+     var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
+@@ -198,9 +211,13 @@ fn restoreFailure(copy: bool) !void {
+     try std.testing.expectEqual(free, pool.freePages());
+     try std.testing.expectEqual(available, pool.available());
+     for (s.entry(id).extra.pages) |pg| try std.testing.expectEqual(@as(u16, 1), pool.holders(pg));
++    try std.testing.expectEqual(@as(u64, 0), s.telemetrySnapshot().resumes_ram_total);
++    try consistent(&s);
+     bytes.fail = false;
+     _ = try s.restoreRam(id, retry);
+     try std.testing.expectEqual(@as(u32, 2), retry.len);
++    s.recordResume(id, true);
++    try std.testing.expectEqual(@as(u64, 1), s.telemetrySnapshot().resumes_ram_total);
+     _ = try retry.releaseAll();
+     try std.testing.expectEqual(free, pool.freePages());
+     try std.testing.expectEqual(@as(usize, 0), b.released);
+@@ -237,7 +254,15 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
+     defer pool.deinit();
+     var bytes: Bytes = .{};
+     // an index without files: neither job runs, so the tier's staging, lanes and directory are never touched
+-    var d: dm.Disk = .{ .gpa = a, .io = std.testing.io, .opts = .{ .root = "", .compat = @splat(0) }, .dir = undefined, .staging = undefined, .lanes = undefined };
++    var d: dm.Disk = .{
++        .gpa = a,
++        .io = std.testing.io,
++        .opts = .{ .root = "", .compat = @splat(0) },
++        .dir = undefined,
++        .staging = undefined,
++        .lanes = undefined,
++        .metrics = .init(std.testing.io, 64 << 30),
++    };
+     defer {
+         d.recs.deinit(a);
+         d.by_key.deinit(a);
+@@ -280,4 +305,9 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
+     try std.testing.expectEqual(@as(usize, 0), restores);
+     try std.testing.expectEqual(@as(usize, 0), parks);
+     try std.testing.expect(!marked);
++    const telemetry = d.telemetrySnapshot();
++    try std.testing.expectEqual(@as(u64, 0), telemetry.restores_active);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.writes_pending);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.loaded_total);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.load_unfit_total);
+ }
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4..c26a2fdb 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -6,6 +6,42 @@ const miss = @import("store_miss.zig");
+ const Store = sm.Store;
+ const Bounded = sm.Bounded;
+ 
++/// Fixed CPU-only retained-session census, mapped by value to core.telemetry.Session by the family.
++pub const Snapshot = struct {
++    ram_entries: u64,
++    ram_bounded_bytes: u64,
++    ram_kv_bytes: u64,
++    resumes_ram_total: u64,
++    resumes_nvme_total: u64,
++    evictions_total: u64,
++    drops_total: u64,
++    covered_drops_total: u64,
++};
++
++/// Read only on the store/pool owner thread: no entry walk, allocation, GPU or filesystem access.
++pub fn telemetrySnapshot(s: *const Store) Snapshot {
++    return .{
++        .ram_entries = s.ram_count,
++        .ram_bounded_bytes = s.bounded_total,
++        .ram_kv_bytes = s.pool.entryOnlyPhysicalBytes(),
++        .resumes_ram_total = s.stats.resumes_ram,
++        .resumes_nvme_total = s.stats.resumes_nvme,
++        .evictions_total = s.stats.evictions,
++        .drops_total = s.stats.drops,
++        .covered_drops_total = s.stats.covered_drops,
++    };
++}
++
++/// Commit once after the family installed all state and completed rank agreement; physical restore is not a resume.
++pub fn recordResume(s: *Store, id: u32, ram: bool) void {
++    if (ram) {
++        s.stats.resumes_ram += 1;
++    } else {
++        s.stats.resumes_nvme += 1;
++        if (s.disk) |d| d.recordLogicalRestore(@intCast(s.entry(id).pos));
++    }
++}
++
+ // Success transfers bounded; failure rolls back this publication, leaves ownership and may retain older evictions.
+ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32, kind: u32) !?u32 {
+     if (ids.len == 0) return error.EmptyEntry;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 03d408d5..278c5c77 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -106,6 +106,8 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
+     var tier: []const u8 = "fresh";
+     var from: u32 = 0;
+     if (try r.store.find(1, ids)) |hit| {
++        const resumes = r.store.telemetrySnapshot();
++        const loaded = r.disk.telemetrySnapshot().loaded_total;
+         if (hit.ram) {
+             const b = try r.store.restoreRam(hit.id, s);
+             try testing.expectEqual(@as(u64, 3000), b.vtable.nbytes(b.ptr));
+@@ -118,6 +120,11 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
+             tier = "disk";
+         }
+         try r.check(s, chat, hit.pos);
++        // Reading pages and bounded blobs is not a successful family resume until its final commit.
++        try testing.expectEqual(resumes.resumes_ram_total, r.store.telemetrySnapshot().resumes_ram_total);
++        try testing.expectEqual(resumes.resumes_nvme_total, r.store.telemetrySnapshot().resumes_nvme_total);
++        try testing.expectEqual(loaded, r.disk.telemetrySnapshot().loaded_total);
++        r.store.recordResume(hit.id, hit.ram);
+         from = @intCast(hit.pos / page);
+     }
+     try s.ensure(ids.len);
+@@ -162,6 +169,14 @@ fn scenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, asy
+     // chat 1's newest turn restores through its two files, bit for bit
+     try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a[0 .. 15 * page]));
+     try testing.expectEqual(@as(u64, 3), st.hits_disk);
++    const restored = r.disk.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 3), restored.loaded_total);
++    try testing.expectEqual(@as(u64, 8 * page + 3 + 6 * page + 12 * page + 40), restored.loaded_tokens_total);
++    try testing.expectEqual(@as(u64, 3), r.store.telemetrySnapshot().resumes_nvme_total);
++    try testing.expectEqual(@as(u64, 1), r.store.telemetrySnapshot().resumes_ram_total);
++    try testing.expectEqual(@as(u64, 0), restored.restores_active);
++    try testing.expectEqual(@as(u64, 0), restored.writes_pending);
++    try testing.expect(restored.loaded_bytes_total > 0);
+     try trace.appendSlice(gpa, &.{ st.parks, st.delta_parks, st.drops, st.covered_drops, st.hits_ram, st.hits_disk, r.pool.freePages(), r.pool.entry_only });
+     var id = r.store.oldest;
+     while (id != store_mod.none) : (id = r.store.entry(id).extra.newer) for (r.store.entry(id).extra.pages) |pg| try trace.append(gpa, pg);
+diff --git a/zig/src/sessions/session_metrics.zig b/zig/src/sessions/session_metrics.zig
+new file mode 100644
+index 00000000..7653c371
+--- /dev/null
++++ b/zig/src/sessions/session_metrics.zig
+@@ -0,0 +1,185 @@
++//! Fixed CPU-only tier telemetry. No core import: sessions is also built as a standalone host module.
++const std = @import("std");
++const Io = std.Io;
++
++pub const Histogram = struct {
++    pub const bounds_ns = [_]u64{
++        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
++        10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000,
++        1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000,
++    };
++    buckets: [bounds_ns.len]u64 = @splat(0),
++    count: u64 = 0,
++    sum_ns: u64 = 0,
++
++    pub fn observeNs(h: *Histogram, ns: u64) void {
++        h.count +|= 1;
++        h.sum_ns +|= ns;
++        for (bounds_ns, &h.buckets) |bound, *bucket| if (ns <= bound) {
++            bucket.* +|= 1;
++        };
++    }
++};
++
++/// Field-for-field value counterpart of core.telemetry.Spill, mapped at the family boundary.
++pub const Spill = struct {
++    budget_bytes: u64 = 0,
++    charged_bytes: u64 = 0,
++    stored_bytes: u64 = 0,
++    entries: u64 = 0,
++    written_total: u64 = 0,
++    written_bytes_total: u64 = 0,
++    loaded_total: u64 = 0,
++    loaded_tokens_total: u64 = 0,
++    loaded_bytes_total: u64 = 0,
++    restores_active: u64 = 0,
++    writes_pending: u64 = 0,
++    write_failed_total: u64 = 0,
++    crc_failed_total: u64 = 0,
++    load_failed_total: u64 = 0,
++    load_unfit_total: u64 = 0,
++    recovery_recovered_total: u64 = 0,
++    recovery_rejected_total: u64 = 0,
++    recovery_invalid_total: u64 = 0,
++    disk_free_bytes: ?u64 = null,
++    disk_free_sampled_at_ns: u64 = 0,
++    restore_seconds: Histogram = .{},
++    write_seconds: Histogram = .{},
++};
++
++pub const Recovery = enum { recovered, rejected, invalid };
++pub const State = struct {
++    io: Io,
++    mutex: Io.Mutex = .init,
++    value: Spill,
++    /// Lane threads add completed syscall bytes, including short reads and bytes later failing checksum checks.
++    read_bytes: std.atomic.Value(u64) = .init(0),
++    /// Maintenance is tier-owned; snapshots never read this cadence state or perform filesystem calls.
++    next_free_sample_ns: i96 = 0,
++
++    pub fn init(io: Io, budget: u64) State {
++        return .{ .io = io, .value = .{ .budget_bytes = budget } };
++    }
++
++    pub fn snapshot(s: *State) Spill {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        var out = s.value;
++        out.loaded_bytes_total = s.read_bytes.load(.monotonic);
++        return out;
++    }
++
++    pub fn census(s: *State, charged: u64, old_size: u64, new_size: u64, old_live: bool, new_live: bool) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.charged_bytes = charged;
++        s.value.stored_bytes = s.value.stored_bytes - old_size + new_size;
++        s.value.entries = s.value.entries - @intFromBool(old_live) + @intFromBool(new_live);
++    }
++
++    pub fn committed(s: *State, size: u64) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.written_total +|= 1;
++        s.value.written_bytes_total +|= size;
++    }
++
++    pub fn logicalRestore(s: *State, tokens: usize) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.loaded_total +|= 1;
++        s.value.loaded_tokens_total +|= tokens;
++    }
++
++    pub fn loadUnfit(s: *State) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.load_unfit_total +|= 1;
++    }
++
++    /// Checksum failures are distinct from other read/header/sink/publish failures, never aliases of Disk.stats.bad.
++    pub fn loadError(s: *State, err: anyerror) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        if (err == error.ChecksumMismatch) s.value.crc_failed_total +|= 1 else s.value.load_failed_total +|= 1;
++    }
++
++    pub fn recovery(s: *State, outcome: Recovery, checksum_failed: bool) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        switch (outcome) {
++            .recovered => s.value.recovery_recovered_total +|= 1,
++            .rejected => s.value.recovery_rejected_total +|= 1,
++            .invalid => s.value.recovery_invalid_total +|= 1,
++        }
++        if (checksum_failed) s.value.crc_failed_total +|= 1;
++    }
++
++    pub fn pendingWrite(s: *State, begin: bool) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        if (begin) s.value.writes_pending += 1 else s.value.writes_pending -= 1;
++    }
++
++    pub fn beginRestore(s: *State) i96 {
++        const start = Io.Clock.awake.now(s.io).toNanoseconds();
++        s.mutex.lockUncancelable(s.io);
++        s.value.restores_active += 1;
++        s.mutex.unlock(s.io);
++        return start;
++    }
++
++    /// One whole restore job, not one base/delta file. Includes failed completed jobs; excludes queue and settle wait.
++    pub fn endRestore(s: *State, start: i96) void {
++        const ns = elapsed(s.io, start);
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.restores_active -= 1;
++        s.value.restore_seconds.observeNs(ns);
++    }
++
++    pub fn endWrite(s: *State, start: i96, success: bool) void {
++        const ns = elapsed(s.io, start);
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.write_seconds.observeNs(ns);
++        if (!success) s.value.write_failed_total +|= 1;
++    }
++
++    /// Called only on tier maintenance, at most once per 30 seconds; retain the last successful sample on error.
++    pub fn maintenance(s: *State, dir: Io.Dir) void {
++        if (@import("builtin").os.tag != .linux) return;
++        const now = Io.Clock.awake.now(s.io).toNanoseconds();
++        if (now < s.next_free_sample_ns) return;
++        s.next_free_sample_ns = now + 30 * std.time.ns_per_s;
++        const Statvfs = extern struct {
++            bsize: u64,
++            frsize: u64,
++            blocks: u64,
++            bfree: u64,
++            bavail: u64,
++            files: u64,
++            ffree: u64,
++            favail: u64,
++            fsid: u64,
++            flag: u64,
++            namemax: u64,
++            spare: [3]u64,
++        };
++        const c = struct {
++            extern "c" fn fstatvfs(fd: c_int, result: *Statvfs) c_int;
++        };
++        var fs: Statvfs = undefined;
++        if (c.fstatvfs(@intCast(dir.handle), &fs) != 0) return;
++        const free: u64 = std.math.mul(u64, fs.bavail, fs.frsize) catch return;
++        const sampled: u64 = @intCast(@max(0, Io.Clock.real.now(s.io).toNanoseconds()));
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        s.value.disk_free_bytes = free;
++        s.value.disk_free_sampled_at_ns = sampled;
++    }
++};
++
++fn elapsed(io: Io, start: i96) u64 {
++    return @intCast(@max(0, Io.Clock.awake.now(io).toNanoseconds() - start));
++}
+diff --git a/zig/src/sessions/store_telemetry_linux_test.zig b/zig/src/sessions/store_telemetry_linux_test.zig
+new file mode 100644
+index 00000000..45a89425
+--- /dev/null
++++ b/zig/src/sessions/store_telemetry_linux_test.zig
+@@ -0,0 +1,112 @@
++//! Real tier restore fit/failure boundaries and logical success are distinct from physical I/O completion.
++const std = @import("std");
++const pm = @import("pool.zig");
++const sm = @import("store.zig");
++const dm = @import("disk.zig");
++const HostPool = @import("pagestore.zig").HostPool;
++const t = std.testing;
++const a = t.allocator;
++
++const Bound = struct {
++    released: u32 = 0,
++    fn nbytes(_: *anyopaque) u64 {
++        return 8;
++    }
++    fn blobs(_: *anyopaque, gpa: std.mem.Allocator) anyerror![]dm.Blob {
++        return gpa.alloc(dm.Blob, 0);
++    }
++    fn release(ptr: *anyopaque) void {
++        const b: *Bound = @ptrCast(@alignCast(ptr));
++        b.released += 1;
++    }
++    fn value(b: *Bound) sm.Bounded {
++        return .{ .ptr = b, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release } };
++    }
++};
++
++fn failures(async_io: bool) !void {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(root);
++    const families = [_]pm.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 8 }};
++    var pool = try pm.Pool.init(a, .{ .families = &families, .page = 4 }, 64, 1, 0);
++    defer pool.deinit();
++    var host = try HostPool.init(a, &pool);
++    defer host.deinit();
++    const disk = try dm.Disk.open(a, t.io, .{
++        .root = root,
++        .compat = @splat(1),
++        .min_tokens = 1,
++        .chunk = 64 << 10,
++        .staging = 4,
++        .lanes = 2,
++    });
++    defer disk.close();
++    var store = try sm.Store.init(a, t.io, &pool, host.store(), disk, .{ .async_io = async_io });
++    defer store.deinit();
++    var bounded: Bound = .{};
++    const src = try pool.newSlot(16);
++    const small = try pool.newSlot(4);
++    const dst = try pool.newSlot(16);
++    const busy = try pool.newSlot(64);
++    const ids = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++    try src.ensure(ids.len);
++    const id = (try store.save(src, bounded.value(), &ids, 1, 0)).?;
++    _ = try src.releaseAll();
++    const park = (try store.beginPark(id)).?;
++    _ = try store.settle(park);
++    try t.expectEqual(@as(u32, 1), bounded.released);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().ram_entries);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().ram_kv_bytes);
++    try t.expectEqual(@as(u64, 1), disk.telemetrySnapshot().written_total);
++    try t.expectEqual(@as(u64, 0), disk.telemetrySnapshot().writes_pending);
++    try t.expectError(error.PastCapacity, store.beginRestore(id, small));
++    try busy.ensure(64);
++    try t.expectError(error.PoolExhausted, store.beginRestore(id, dst));
++    _ = try busy.releaseAll();
++    const unfit = disk.telemetrySnapshot();
++    try t.expectEqual(@as(u64, 2), unfit.load_unfit_total);
++    try t.expectEqual(@as(u64, 0), unfit.load_failed_total);
++    try t.expectEqual(@as(u64, 0), unfit.restores_active);
++    try t.expectEqual(@as(usize, 0), store.pending.items.len);
++    // The family may reject installation even after a successful physical restore: no logical hit yet.
++    const job = try store.beginRestore(id, dst);
++    var restored = (try store.settle(job)).?;
++    restored.deinit(a);
++    const physical = disk.telemetrySnapshot();
++    try t.expect(physical.loaded_bytes_total > 0);
++    try t.expectEqual(@as(u64, 0), physical.loaded_total);
++    try t.expectEqual(@as(u64, 0), physical.loaded_tokens_total);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().resumes_nvme_total);
++    _ = try dst.releaseAll();
++    // Delete only this isolated fixture's file while retaining its registry record: the real job now fails.
++    var name_buf: [48]u8 = undefined;
++    const name = try std.fmt.bufPrint(&name_buf, "{x}.tfs", .{&store.entry(id).key});
++    try disk.dir.deleteFile(t.io, name);
++    const failed = try store.beginRestore(id, dst);
++    if (store.settle(failed)) |unexpected| {
++        if (unexpected) |r| {
++            var copy = r;
++            copy.deinit(a);
++        }
++        return error.ExpectedRestoreFailure;
++    } else |_| {}
++    const after = disk.telemetrySnapshot();
++    try t.expectEqual(@as(u64, 1), after.load_failed_total);
++    try t.expectEqual(@as(u64, 0), after.loaded_total);
++    try t.expectEqual(@as(u64, 0), after.loaded_tokens_total);
++    try t.expectEqual(@as(u64, 2), after.load_unfit_total);
++    try t.expectEqual(@as(u64, 0), after.restores_active);
++    try t.expectEqual(@as(u64, 0), after.writes_pending);
++    try t.expectEqual(@as(u64, 2), after.restore_seconds.count);
++    try t.expectEqual(@as(u32, 0), dst.len);
++    try t.expectEqual(@as(usize, 0), store.pending.items.len);
++    try t.expectEqual(@as(u64, 64), pool.census().free);
++    try t.expectEqual(@as(u64, 0), pool.census().promised);
++}
++
++test "Session telemetry: fit decisions and failed restore settlement do not leak or commit a logical resume" {
++    try failures(false);
++    try failures(true);
++}
+diff --git a/zig/src/sessions/store_telemetry_test.zig b/zig/src/sessions/store_telemetry_test.zig
+new file mode 100644
+index 00000000..2fd43ee6
+--- /dev/null
++++ b/zig/src/sessions/store_telemetry_test.zig
+@@ -0,0 +1,128 @@
++//! Real RAM ownership transitions and rank-local bytes, independent of pool admission policy.
++const std = @import("std");
++const pm = @import("pool.zig");
++const sm = @import("store.zig");
++const dm = @import("disk.zig");
++const HostPool = @import("pagestore.zig").HostPool;
++const t = std.testing;
++const a = t.allocator;
++
++const Bound = struct {
++    released: u32 = 0,
++    fn nbytes(_: *anyopaque) u64 {
++        return 8;
++    }
++    fn blobs(_: *anyopaque, gpa: std.mem.Allocator) anyerror![]dm.Blob {
++        return gpa.alloc(dm.Blob, 0);
++    }
++    fn release(ptr: *anyopaque) void {
++        const b: *Bound = @ptrCast(@alignCast(ptr));
++        b.released += 1;
++    }
++    fn value(b: *Bound) sm.Bounded {
++        return .{ .ptr = b, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release } };
++    }
++};
++
++fn ownership(split: bool, rank: u32) !void {
++    const families = [_]pm.Family{
++        .{ .name = "replicated", .ratio = 1, .row_bytes = 3 },
++        .{ .name = "shardable", .ratio = 1, .row_bytes = 5, .split = split },
++    };
++    var pool = try pm.Pool.init(a, .{ .families = &families, .page = 4 }, 64, 2, rank);
++    defer pool.deinit();
++    var host = try HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sm.Store.init(a, t.io, &pool, host.store(), null, .{});
++    defer store.deinit();
++    var bounds: [2]Bound = .{ .{}, .{} };
++    const src = try pool.newSlot(16);
++    const dst = try pool.newSlot(16);
++    const ids = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++    try src.ensure(ids.len);
++    const older = (try store.save(src, bounds[0].value(), ids[0..8], 1, 0)).?;
++    const newer = (try store.save(src, bounds[1].value(), &ids, 1, 0)).?;
++    try t.expectEqual(@as(u64, 2), store.telemetrySnapshot().ram_entries);
++    try t.expectEqual(@as(u64, 16), store.telemetrySnapshot().ram_bounded_bytes);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().ram_kv_bytes);
++    _ = try src.releaseAll();
++    const physical: u64 = if (!split) 96 else if (rank == 0) 76 else 56;
++    try t.expectEqual(physical, store.telemetrySnapshot().ram_kv_bytes);
++    // Two entries reference five pages, but only three distinct physical page ids are retained.
++    try t.expectEqual(@as(u32, 3), pool.entry_only);
++    try t.expectEqual(@as(u64, 12), pool.census().reclaimable);
++    try t.expectEqual(@as(u64, 64), pool.census().capacity);
++    try t.expectEqual(@as(u64, if (split) 66 else 96), pool.entryOnlyBytes());
++    const before_find = store.telemetrySnapshot();
++    _ = try store.find(1, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
++    try t.expectEqual(before_find.resumes_ram_total, store.telemetrySnapshot().resumes_ram_total);
++    _ = try store.restoreRam(newer, dst);
++    const partial_bytes: u64 = if (!split or rank == 0) 32 else 12;
++    try t.expectEqual(partial_bytes, store.telemetrySnapshot().ram_kv_bytes);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().resumes_ram_total);
++    store.recordResume(newer, true);
++    try t.expectEqual(@as(u64, 1), store.telemetrySnapshot().resumes_ram_total);
++    try t.expectEqual(@as(u64, 0), store.telemetrySnapshot().resumes_nvme_total);
++    _ = try dst.releaseAll();
++    try t.expectEqual(physical, store.telemetrySnapshot().ram_kv_bytes);
++    _ = try store.evict(older);
++    try t.expectEqual(@as(u64, 1), store.telemetrySnapshot().ram_entries);
++    try t.expectEqual(@as(u64, 8), store.telemetrySnapshot().ram_bounded_bytes);
++    try t.expectEqual(physical, store.telemetrySnapshot().ram_kv_bytes);
++    try t.expectEqual(@as(u64, 1), store.telemetrySnapshot().covered_drops_total);
++    _ = try store.evict(newer);
++    const empty = store.telemetrySnapshot();
++    try t.expectEqual(@as(u64, 0), empty.ram_entries);
++    try t.expectEqual(@as(u64, 0), empty.ram_bounded_bytes);
++    try t.expectEqual(@as(u64, 0), empty.ram_kv_bytes);
++    try t.expectEqual(@as(u64, 2), empty.evictions_total);
++    try t.expectEqual(@as(u64, 2), empty.drops_total);
++    try t.expectEqual(@as(u64, 64), pool.census().free);
++    try t.expectEqual(@as(u64, 0), pool.census().reclaimable);
++    for (bounds) |b| try t.expectEqual(@as(u32, 1), b.released);
++}
++
++test "Session telemetry: shared entries and slots count unique rank-local bytes through eviction" {
++    for ([_]bool{ false, true }) |split| for (0..2) |rank| try ownership(split, @intCast(rank));
++}
++
++test "Session telemetry: observational census preserves promises and residue-constrained availability" {
++    var pool = try pm.Pool.init(a, .{ .families = &.{}, .page = 4 }, 48, 3, 0);
++    defer pool.deinit();
++    const slot = try pool.newSlot(24);
++    slot.reserve(5);
++    const before = pool.census();
++    try t.expectEqual(@as(u64, 48), before.capacity);
++    try t.expectEqual(@as(u64, 48), before.free);
++    try t.expectEqual(@as(u64, 28), before.available);
++    try t.expectEqual(@as(u64, 20), before.promised);
++    try t.expectEqual(@as(u64, 24), before.run_tokens);
++    try t.expectEqual(@as(?bool, null), before.run);
++    try t.expectEqualSlices(u32, &.{ 2, 2, 1 }, before.promised_by_residue[0..3]);
++    try slot.ensure(9);
++    const mapped = pool.census();
++    try t.expectEqual(@as(u64, 36), mapped.free);
++    try t.expectEqual(@as(u64, 28), mapped.available);
++    try t.expectEqual(@as(u64, 8), mapped.promised);
++    try t.expectEqual(@as(u64, 24), mapped.run_tokens);
++    try t.expectEqualSlices(u32, &.{ 2, 2, 3 }, mapped.available_by_residue[0..3]);
++    const kept = [_]u32{ slot.pages[0], slot.pages[1] };
++    pool.share(&kept);
++    pool.share(kept[0..1]);
++    _ = try slot.releaseAll();
++    const idle = pool.census();
++    try t.expectEqual(@as(u64, 40), idle.free);
++    try t.expectEqual(@as(u64, 40), idle.available);
++    try t.expectEqual(@as(u64, 8), idle.reclaimable);
++    try t.expectEqual(@as(u64, 0), idle.promised);
++    try t.expectEqual(@as(u64, 36), idle.run_tokens);
++    try t.expectEqualSlices(u32, &.{ 1, 1, 0 }, idle.reclaimable_by_residue[0..3]);
++    try pool.drop(kept[0..1]);
++    try t.expectEqual(@as(u64, 8), pool.census().reclaimable);
++    try pool.drop(&kept);
++    const empty = pool.census();
++    try t.expectEqual(@as(u64, 48), empty.available);
++    try t.expectEqual(@as(u64, 48), empty.run_tokens);
++    try t.expectEqual(@as(u64, 0), empty.reclaimable);
++    try t.expectEqual(@as(u32, 12), pool.available());
++}

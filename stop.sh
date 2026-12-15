@@ -19,6 +19,16 @@ cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
 source ./scripts/nodes.sh
 
+# Metrics listeners live inside their owning containers. Remove only the recipe's disposable worker copy.
+worker_metrics_cleanup() {
+  worker "$1" "if [ -d $WORKER_METRICS_KEY_DIR ]; then
+    rm -f $WORKER_METRICS_KEY_COPY $WORKER_METRICS_KEY_COPY.new && rmdir $WORKER_METRICS_KEY_DIR
+  fi"
+}
+metrics_cleanup_dry_run() {
+  log "DRY_RUN=1: would remove vision sidecar $VISION_CONTAINER (RPC and metrics HTTP) and private worker metrics copies; source key files are retained"
+}
+
 # Where the containers are: here (rank 0) and on the workers (rank i on worker i). A Spark whose containers could
 # not be listed (ssh or docker ps failed) may still run its rank: unknown=1, and stop.sh fails (exit 1).
 unknown=0
@@ -53,11 +63,16 @@ for i in $workers; do
 done
 if (( here == 0 && any == 0 )); then
   (( unknown == 0 )) || die "No container named $CONTAINER_NAME on the Sparks it could check; one it could not check may still run one"
-  [[ "${DRY_RUN:-0}" == 1 ]] || {
+  if [[ "${DRY_RUN:-0}" == 1 ]]; then
+    metrics_cleanup_dry_run
+  else
     docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
-    for i in $workers; do worker "$i" "docker rm -f '${VISION_CONTAINER:-dsv41-vision}' >/dev/null 2>&1; true" 2>/dev/null || true; done
+    for i in $workers; do
+      worker "$i" "docker rm -f '${VISION_CONTAINER:-dsv41-vision}' >/dev/null 2>&1; true" 2>/dev/null || true
+      worker_metrics_cleanup "$i" || die "could not remove private metrics key on $(worker_host "$i")"
+    done
     memguard_stop
-  }
+  fi
   if (( nw <= 1 )); then log "No container named $CONTAINER_NAME on either Spark: nothing to stop"
   else log "No container named $CONTAINER_NAME on any Spark: nothing to stop"; fi
   exit 0
@@ -78,6 +93,7 @@ if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" 
   (( busy == 0 )) || warn "$busy request(s) still running will be cut off"
 fi
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
+  metrics_cleanup_dry_run
   log "DRY_RUN=1: would stop and remove $CONTAINER_NAME $where (up to ${STOP_TIMEOUT:-30}s); nothing is stopped"
   if (( here )); then printf '[dry-run] rank 0 here:\n  docker stop -t %s %s; (its log saved to %s); docker rm -f %s\n' "${STOP_TIMEOUT:-30}" "$CONTAINER_NAME" "$LOG_DIR" "$CONTAINER_NAME"; fi
   for i in $workers; do
@@ -106,6 +122,7 @@ stop_worker() {
     warn "could not give rank $1's spill files back to their directory's owner on $h"
   saved=$(worker_save_log "$1") || warn "could not save rank $1's log on $h"
   worker "$1" "docker rm -f '$CONTAINER_NAME' >/dev/null" || { warn "could not stop rank $1 on $h"; return 1; }
+  worker_metrics_cleanup "$1" || { warn "could not remove private metrics key on $h"; return 1; }
   log "Stopped and removed rank $1 on $h${saved:+; its log there: $saved}"
 }
 wpids=()

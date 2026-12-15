@@ -1,0 +1,31 @@
+# OPTIONAL scrape_configs fragment. Merge only the independently installed collectors you have qualified.
+# Nothing here launches a collector, model, CUDA benchmark or GPU workload. Keep collectors/Prometheus
+# off the memory-constrained inference pair unless their memory/CPU overhead is separately qualified.
+# Suggested bounded node_exporter selection (loopback only):
+# --web.listen-address=127.0.0.1:9100 --collector.disable-defaults --collector.cpu --collector.meminfo
+# --collector.filesystem --collector.diskstats --collector.netdev --collector.loadavg --collector.uname --collector.stat
+# Restrict filesystem mounts/devices to the model/session disks; exclude container/pseudo filesystems.
+# GB10 is unified-memory hardware: host MemAvailable, device-held bytes and NVIDIA framebuffer figures
+# are NOT interchangeable and MUST NOT be summed as independent memory capacities.
+# The NVIDIA job is opt-in only after its exporter/version supports GB10 and real idle readings are
+# validated against vendor tools. Missing/unsupported utilization is unknown, never 0 or tokens/s-derived MFU.
+# Do not install DCGM by default, enable profiling fields, run diagnostic stress tests or start GPU jobs.
+scrape_configs:
+  - job_name: tensorfold-host
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    sample_limit: 10000
+    static_configs:
+      - targets: ['127.0.0.1:19100'] # private tunnel to rank0 node_exporter loopback:9100
+        labels: {cluster: dsv41-spark, node: DragonCave, component: host}
+      - targets: ['127.0.0.1:19101'] # private tunnel to rank1 node_exporter loopback:9100
+        labels: {cluster: dsv41-spark, node: DragonForce, component: host}
+  - job_name: tensorfold-hardware
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    sample_limit: 10000
+    static_configs:
+      - targets: ['127.0.0.1:19400'] # only a separately validated GB10-compatible exporter
+        labels: {cluster: dsv41-spark, node: DragonCave, component: hardware}
+      - targets: ['127.0.0.1:19401']
+        labels: {cluster: dsv41-spark, node: DragonForce, component: hardware}

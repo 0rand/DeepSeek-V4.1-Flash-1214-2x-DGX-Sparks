@@ -6,6 +6,33 @@
   - Release PyTorch CUDA activation cache in `vision_encoder.py`: `handle()` now deletes per-image intermediate tensors (`patches`, `types`, `span`) and runs `gc.collect()` + `torch.cuda.empty_cache()` in a `finally:` block after every request while keeping ViT/aligner weights preloaded and warm, preventing permanent ~1.4 GiB unified-memory growth after multi-image batches.
   - Added optional `VISION_ON_WORKER=1` (default `0`): runs `dsv41-vision` on the worker Spark over CX7 (auto-binding to `LINK_WORKER_ADDR[1]` / `FABRIC_PEER`, or explicit `VISION_ADDR`) to balance head vs worker memory when the head carries extra host services. `stop.sh` now stops and removes `dsv41-vision` on both head and workers so no orphan container is left behind.
   - Lowered default `MEMGUARD_GIB` from `2.5` to `2.0` (aligned with `FLOOR_HARD_GIB=2.0`, `FLOOR_GIB=3.5`, `SERVE_DIP_GIB=2.0`) to prevent false `memguard` kills during normal serving dips on 121 GiB Sparks.
+- `zig/patches-upstream/0075`–`0079` (owned fork): full TensorFold 1.4.2 telemetry suite. Native fixed-size CPU
+  telemetry/Prometheus renderer, head `/metrics` + additive `/v1/load`/`/v1/memory` `telemetry` Snapshot, rank-1
+  follower metrics-only HTTP listener (`TF_METRICS_HOST:TF_METRICS_PORT`, default `127.0.0.1:8101`), vision sidecar
+  listener (`VISION_METRICS_HOST:VISION_METRICS_PORT`, default `127.0.0.1:18951`), session/KV/spill census and
+  recovery/error/floor accounting, request/work/outcome/cancellation/latency/speculation metrics, TP boundary and
+  startup/resource samples, and GPU-free scrape paths. Recipe lifecycle provisions a separate mode-600
+  `METRICS_KEY_FILE` at runtime, mounts it read-only only where required, and cleans up worker copies on stop.
+  Live verification caught and fixed: follower startup reading `TF_TP_RANK`/`TF_TP_WORLD` through the strict env
+  registry (now raw TP-bounded parsing); duplicate tool-feature samples when telemetry metadata was already
+  published; and missing `kv_pool_*` metrics when the session store was off (pool census now reads the actual KV
+  pool). Candidate image `tensorfold-dsv41:dsv41-mul1-tp2-5f8d35027422` is running on both ranks and vision
+  sidecar; API smoke, vision encode+telemetry, KV pool/limits, auth/scrape parsing, Prometheus rules and
+  decode/multi/prefill/needle benchmarks pass; sequential outputs match the preserved baseline image. CPU
+  qualification (`tools/selftest.py`, lifecycle/credential/exact/vision unit tests, native host telemetry/session
+  tests, EngineMetrics consumer tests) passes. The recipe now enables `TF_DSV41_SESSION_SLOTS=1` and stages
+  `TF_DSV41_SESSION_RAM_MIB=25`; live session/spill telemetry is active and one recovered spill file confirms the
+  SSD recovery path. Remaining blockers: concurrent outputs vary run-to-run on both candidate and baseline
+  (pre-existing); head `/metrics` is unauthenticated on `0.0.0.0:8100` while `API_KEY=0`; earlyoom is disabled
+  after killing the stack at its old threshold; and rank-1 `CUBLAS_STATUS_INTERNAL_ERROR (14)` caused a fail-fast
+  restart. Receipts are in `~/.local/state/dsv41-tensorfold/qualification-20261215-candidate/`.
+- `observability/`: Prometheus scrape configuration (head/follower/vision, loopback tunnel + bearer file mapping),
+  recording/alert rules, and optional host collectors; `promtool check config`/`check rules` pass and scraped fake
+  output parses (only `tensorfold:` colon-prefix lint warnings from the existing naming convention).
+- `tools/`: canonical 1.4.2 qualification migration for `checklib.py`, `exact.py` (full 64-hex `token_sha256` only),
+  `spill_check.py`, `kv_shard_check_e2e.py` (logical `kv_pool_*`/session locality, no legacy `kv_shard.*`),
+  `fake_server.py` (head + worker canonical `/metrics` + Snapshot), `selftest.py`, `vision_metrics.py`, and
+  `tools/PORT-VALIDATION.md`; `scripts/test_metrics_lifecycle.py` covers key/listener/start-stop behavior.
 - `zig/patches-upstream/0074` + `tools/vision/` (`VISION=1`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`, `POOL_TOKENS=2097152`):
   adds full vision (up to **50 images/request**) and **video (`video_url`)** support to CUDA `dsv41-serve`. Four zero-spill CUDA
   kernels (`dsv41_vision_fill`, `dsv41_image_keep`, `dsv41_image_split`, `dsv41_image_merge`) wire TensorFold's `forward_hooks.Vision`

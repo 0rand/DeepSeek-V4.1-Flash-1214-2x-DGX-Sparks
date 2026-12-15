@@ -1,900 +1,562 @@
 #!/usr/bin/env python3
-"""A tiny stand-in for the native server, so the port's checks can be self-tested on a laptop (tools/selftest.py).
+"""CPU qualification fixture: canonical /v1/load Snapshot and independent rank /metrics.
 
-    python3 -I tools/fake_server.py --port 18888 [--spill-dir D0 --spill-dir-rank1 D1] [--serial-prefill]
-                                    [--kv-shard --pool P] [--context W] [--mutate NAME] ...
-
-OpenAI-compatible /v1/chat/completions (non-streaming and SSE, greedy and deterministic: the reply depends only on the
-messages and max_tokens), /v1/models (no max_model_len, as the engine's), /tokenize (count, max_model_len: the only
-place the window is reported, as the engine's), /health and /metrics in the engine's shapes (status_routes.zig
-putCache, metrics.zig cacheFamilies): prompt_cache{...} with `spill` an ARRAY of per-rank {rank, <TierCounts>},
-tensorfold:spill_<name>{rank="N"}, ...; and KV sharding's as shard-lanes merged them (status_routes.zig
-putKvParts, metrics.zig kvPartFamilies): /health kv_shard{<lanes.kv_parts.Stats>, per_part: [{part, free, live_rows,
-kept_rows, twin_rows, hold_rows, live}]}, /metrics tensorfold:kv_shard_<counter> and kv_shard_part_<row>{part="N"}.
-
-What it simulates, with real files and real timing so the checks exercise their own logic:
-- a prompt is its words (each a token) after a role tag; kept points sit at 2048-token boundaries with the native rule
-  `0 < at`, `at % grid == 0`, `at <= len - window`; a kept state is usable at any of its boundaries (a shared prefix);
-- memory holds --mem-points kept states, least recently used evicted first (prompt_cache.evicted);
-- the disk tier (with --spill-dir): written at keep by a writer thread under `<dir>/native-spill-fake/rank<N>/` in
-  spill-store's layout (blocks/*.blk, points/*.{ids,st,man}, temporaries named `.<x>`, manifest last), one root per
-  rank, each rank with its own counters and its own IN-MEMORY index (as store.zig: presence and the start of a read
-  come from the index; a manifest file is read only at start, so removing one while running changes nothing until a
-  restart). At start temporaries are dropped and each rank recovers its own manifests; a restore needs every rank's
-  index to hold the point (else presence_refused), then reads both ranks' files block by block with
-  --restore-ms-per-block (a file that cannot be opened: read_failed; wrong size: size_errors; CRC: crc_errors; each on
-  the rank it happened, plus restores_failed), and is cancelled when its client leaves (restores_cancelled). The
-  free-disk floor is the store's rule, per rank, at keep: refused (no_space) when floor + need + queued > free
-  (--disk-free-bytes simulates a disk of that size, less what the rank stores);
-- the native admission (--serial-prefill): one whole prompt pass at a time, each looking the cache up again once the
-  pass before it has kept its state, so requests sharing a prefix compute it once (without it, prefills overlap and
-  a shared prefix is computed again beside the first: what prefix_fanout's --expect-one-fill must catch);
-- KV sharding (--kv-shard --pool P): the start-up line rank 0 logs (`dsv41: pool ... a conversation may use up to
-  ...`) is written to --startup-log (what the runbook greps from docker logs); two parts, placement by fewer live
-  streams then the lower part (simplified, so sequential fillers press one part); with --kv-carry 1 (default) carries
-  when a hit's part lacks room and the other has it (counted at admission: carries, carry_pressure, moved_tokens,
-  moved_bytes at 720 B a token, copies; the destination's hold_rows while it runs), and live moves (moves) when a
-  fresh request fits in no part but would once the other part takes one part's live streams; kept states given up for
-  room (staled); with --kv-twins 1 (default) borrowed twins for a long fresh prompt (twins_made, twin_rows until its
-  first decode round); untwinned prompt chunks fetch (prompt_fetches, prompt_rows, prompt_bytes); every decode token
-  is a round (fetch_rounds, or owner_rounds with --kv-decode owner); and the window one conversation may use reported
-  apart from the pool (parts x part_rows). POST /fake/kill-rank1 kills "rank 1": requests in flight end with an error
-  and the server exits, as rank 0 does once its peer is gone.
---mutate injects one fault so the checks can be shown to catch it: restore-wrong (a disk-restored reply differs),
-no-disk (the tier never restores), ignore-crc (damaged blocks restore, wrongly), conc-wrong (replies differ while more
-than four run at once), shard-wrong (part 1's replies differ), no-token-sha (no tensorfold.token_sha), ignore-presence
-(a restore reads a point some rank's index lacks), admit-over-window (a prompt past the window is served), leak-hold
-(a carry whose client left keeps its destination held), twin-fetch (a twinned prompt fetches anyway), kill-hang (after
-/fake/kill-rank1 the requests in flight hang: rank 0 never notices its peer is gone).
-Stdlib only. POST /fake/stop exits at once (os._exit, as a kill would) for restart tests.
+This is not a model or a native session-format implementation. Session fixtures use
+one checksummed .tfs payload per entry and real atomic writes/reads, permitting
+consumer fault regressions without reviving retired /health cache contracts.
+The worker listener exposes only /metrics and /readyz, with its own bearer key.
 """
 import argparse
 import collections
 import hashlib
+import hmac
 import json
 import os
 import re
 import select
 import socket
+import socketserver
+import struct
+import sys
 import threading
 import time
-import sys
 import zlib
-import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
-from checklib import SPILL_FIELDS, KV_FIELDS, KV_GAUGES, KV_PART_FIELDS  # noqa: E402  (the engine's names, one list)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import checklib as C
 
-WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec "
-         "romeo sierra tango uniform victor whiskey xray yankee zulu").split()
-BLOCK_BYTES = 4096
-SMALL_BYTES = 1024
-KV_BYTES_PER_TOKEN = 720      # owner-only bytes a token a carry or move sends (shard-lanes' figure)
-
-
-def sha(b) -> str:
-    return hashlib.sha256(b if isinstance(b, bytes) else b.encode()).hexdigest()
+WORDS = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu".split()
 
 
 class Gone(Exception):
-    """The client closed its connection."""
-
-
-class RankDead(Exception):
-    """Rank 1 was killed (/fake/kill-rank1): the pair is broken."""
+    pass
 
 
 class Fake:
     def __init__(self, a):
         self.a = a
         self.lock = threading.RLock()
-        self.c = collections.Counter()           # prompt_cache counters
-        self.t = [collections.Counter(), collections.Counter()]   # the tier's, per rank
-        self.k = collections.Counter({k: 0 for k in KV_FIELDS if k not in KV_GAUGES})   # kv_shard's counters
-        self.mem = collections.OrderedDict()     # id -> {"at", "hashes", "part"}
-        self.index = {}                          # boundary hash -> (id, at)
-        self.next_id = 1
-        self.disk = {}                           # point hash -> its manifest (rank 0's index: what lookups find)
-        self.have = [set(), set()]               # each rank's in-memory index of published points
-        self.stored = [0, 0]                     # bytes each rank stores
-        self.queued = [0, 0]                     # bytes each rank has queued
-        self.prefill_gate = threading.Lock()     # --serial-prefill: one prompt pass at a time
-        self.streams = {}                        # live streams: id -> {"part", "need"} (a move changes "part")
-        self.next_sid = 1
-        self.kept_rows = {0: 0, 1: 0}            # rows kept states hold per part
-        self.twin = {0: 0, 1: 0}                 # borrowed twins' rows per part
-        self.hold = {0: 0, 1: 0}                 # destinations reserved (a carry in flight) per part
-        self.rank1_dead = False
-        self.active = 0
-        self.slots = threading.Semaphore(a.parallel)
-        self.writes = []                         # pending write jobs
-        self.wcond = threading.Condition(self.lock)
-        self.pending_restores = {}               # point hash -> event (coalesced restores)
-        self.part_size = a.pool // 2 if a.kv_shard else a.pool
-        self.window = min(a.context, self.part_size - 18) if a.kv_shard else a.context
-        if a.startup_log:       # rank 0's start-up line (model.zig), as docker logs would show it
-            with open(a.startup_log, "a") as f:
-                f.write(f"info: dsv41: pool {a.pool} positions, {'fetch' if a.kv_shard else 'off'} {self.part_size} a "
-                        f"part; a conversation may use up to {self.window} tokens; compressed planes 1 MiB a rank (2 MiB "
-                        f"replicated); arena 3 MiB used\n")
+        self.gate = threading.Lock()
+        self.mem = collections.OrderedDict()
+        self.disk = [{}, {}]
+        self.counts = [collections.Counter(), collections.Counter()]
+        self.work = collections.Counter()
+        self.active = self.waiting = 0
+        self.last_work = 0
+        self.phase = "idle"
+        self.roots = []
+        self.queued = set()
+        self.jobs = collections.deque()
+        self.condition = threading.Condition(self.lock)
+        self.hist = [{"spill_restore_seconds": [], "spill_write_seconds": []} for _ in range(2)]
+        self.disk_free_total = int(getattr(a, "disk_free_bytes", 10 ** 12))
+        self.floor = int(getattr(a, "spill_min_free_gib", 0.0) * (1 << 30))
         if a.spill_dir:
-            self.roots = [os.path.join(d, "native-spill-fake", f"rank{i}") for i, d in
-                          enumerate([a.spill_dir, a.spill_dir_rank1 or a.spill_dir + "-rank1"])]
-            self.recover()
+            self.roots = [os.path.join(d, "0123456789abcdef", f"rank{r}") for r, d in enumerate(
+                [a.spill_dir, a.spill_dir_rank1 or a.spill_dir + "-rank1"])]
+            for rank, root in enumerate(self.roots):
+                os.makedirs(root, exist_ok=True)
+                for name in os.listdir(root):
+                    path = os.path.join(root, name)
+                    if name.endswith(".tmp"):
+                        os.remove(path)
+                    elif name.endswith(".tfs"):
+                        try:
+                            meta, _, _ = self.read_file(path)
+                            self.disk[rank][meta["key"]] = meta
+                            self.counts[rank]["recovery_recovered_total"] += 1
+                        except (OSError, ValueError):
+                            self.counts[rank]["recovery_invalid_total"] += 1
             threading.Thread(target=self.writer, daemon=True).start()
 
-    # ------------------------------------------------------------------ prompts
     def tokens(self, messages):
+        result = []
+        for message in messages:
+            result.append("<" + message.get("role", "user") + ">")
+            content = message.get("content") or ""
+            if isinstance(content, list):
+                content = " ".join(p.get("text", "") if p.get("type", "text") == "text" else
+                                   "<image:" + C.sha(json.dumps(p, sort_keys=True)) + ">" for p in content)
+            result.extend(content.split())
+        return result + ["<assistant>"]
+
+    def boundaries(self, tokens):
+        h = hashlib.sha256()
         out = []
-        for m in messages:
-            out.append(f"<{m.get('role')}>")
-            c = m.get("content") or ""
-            if isinstance(c, list):      # a picture is one token named by its payload's digest (the engine's spans)
-                c = " ".join(p.get("text", "") if p.get("type", "text") == "text" else
-                             "<picture:" + sha(json.dumps(p, sort_keys=True))[:16] + ">"
-                             for p in c if isinstance(p, dict))
-            out.extend(c.split())
-        out.append("<assistant>")
+        for i, token in enumerate(tokens, 1):
+            h.update(token.encode() + b"\0")
+            if i % self.a.grid == 0 and i <= len(tokens) - self.a.window:
+                out.append((i, h.copy().hexdigest()))
         return out
 
-    def boundaries(self, toks):
-        """[(at, hash)] at every grid boundary the native rule allows for this prompt."""
-        a, out, h = self.a, [], hashlib.sha256()
-        limit = len(toks) - a.window
-        for i, tk in enumerate(toks):
-            h.update(tk.encode() + b"\0")
-            at = i + 1
-            if at % a.grid == 0 and at <= limit:
-                out.append((at, h.copy().hexdigest()))
-        return out
+    def path(self, rank, key):
+        return os.path.join(self.roots[rank], key[:32] + ".tfs")
 
-    def reply(self, toks, max_tokens, salt=""):
-        ph = sha("\0".join(toks) + f"|{max_tokens}|{salt}")
-        n = max(1, min(max_tokens, 12 + int(ph[:2], 16) % 20))
-        return [WORDS[int(ph[(2 * i) % 60:(2 * i) % 60 + 2], 16) % len(WORDS)] for i in range(n)], ph
+    @staticmethod
+    def read_file(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) < 8:
+            raise ValueError("truncated header")
+        length, crc = struct.unpack("<II", data[:8])
+        if length > len(data) - 8:
+            raise ValueError("truncated metadata")
+        meta = json.loads(data[8:8 + length])
+        payload = data[8 + length:]
+        if zlib.crc32(payload) != crc:
+            raise ValueError("crc")
+        return meta, payload, len(data)
 
-    # ------------------------------------------------------------------ memory
-    def mem_best(self, bounds):
-        best = 0
-        for at, h in bounds:
-            if h in self.index:
-                best = at
-        return best
-
-    def mem_keep(self, bounds, at, part=0):
-        hs = [h for b, h in bounds if b <= at]
-        if not hs:
+    def enqueue_write_locked(self, entry):
+        if not self.roots or entry["at"] < self.a.spill_min_tokens:
             return
-        if hs[-1] in self.index:      # already kept: refresh
-            i = self.index[hs[-1]][0]
-            if i in self.mem and self.mem[i]["at"] >= at:
-                self.mem.move_to_end(i)
-                return
-        i = self.next_id
-        self.next_id += 1
-        self.mem[i] = {"at": at, "hashes": hs, "part": part}
-        for b, h in bounds:
-            if b <= at:
-                self.index[h] = (i, b)
-        self.c["kept"] += 1
-        if self.a.kv_shard:
-            self.kept_rows[part] += at
+        key = entry["key"]
+        if key in self.queued or any(key in d for d in self.disk):
+            return
+        self.queued.add(key)
+        self.jobs.append(entry)
+        for rank in range(2):
+            self.counts[rank]["writes_pending"] += 1
+        self.condition.notify()
+
+    def retain(self, bounds):
+        if not bounds:
+            return
+        at, key = bounds[-1]
+        entry = {"key": key, "at": at, "bounds": bounds}
+        self.mem[key] = entry
+        self.mem.move_to_end(key)
+        self.enqueue_write_locked(entry)
         while len(self.mem) > self.a.mem_points:
-            self.evict_one()
-
-    def evict_one(self, part=None):
-        for i, e in self.mem.items():
-            if part is None or e["part"] == part:
-                break
-        else:
-            return False
-        e = self.mem.pop(i)
-        for h in e["hashes"]:
-            if self.index.get(h, (None,))[0] == i:
-                del self.index[h]
-        self.c["evicted"] += 1
-        if self.a.kv_shard:
-            self.kept_rows[e["part"]] -= e["at"]
-            if part is not None:
-                self.k["staled"] += 1          # given up for a placement in its part
-        return True
-
-    # ------------------------------------------------------------------ KV parts
-    def live(self, p):
-        return sum(1 for x in self.streams.values() if x["part"] == p)
-
-    def live_rows(self, p):
-        return sum(x["need"] for x in self.streams.values() if x["part"] == p)
-
-    def room(self, p):
-        return self.part_size - self.live_rows(p) - self.kept_rows[p] - self.twin[p] - self.hold[p]
-
-    def make_room(self, part, need):
-        """A fresh request of `need` rows fits in no part: move one part's live streams into the other when that
-        frees enough (a live move, --kv-carry 1), giving up kept states as needed; else (simplified) the request
-        overcommits `part`, so that sequential fillers keep pressing one part. Returns the part it goes to."""
-        if self.a.kv_carry:
-            for p in (part, 1 - part):
-                q = 1 - p
-                moving = [x for x in self.streams.values() if x["part"] == p]
-                rows = sum(x["need"] for x in moving)
-                spare = self.part_size - self.live_rows(q) - self.twin[q] - self.hold[q]   # kept states can go
-                if moving and rows <= spare and self.part_size - self.twin[p] - self.hold[p] >= need:
-                    while self.room(q) < rows and self.evict_one(q):
-                        pass
-                    for x in moving:
-                        x["part"] = q
-                    self.k["moves"] += len(moving)
-                    self.k["moved_tokens"] += rows
-                    self.k["moved_bytes"] += rows * KV_BYTES_PER_TOKEN
-                    self.k["copies"] += len(moving)
-                    self.k["copy_bytes"] += rows * KV_BYTES_PER_TOKEN
-                    while self.room(p) < need and self.evict_one(p):
-                        pass
-                    return p
-        if self.room(part) < need:     # simplified: the fake overcommits instead of waiting (no_part counts it)
-            self.k["no_part"] += 1
-        return part
-
-    def check_rank1(self, check_gone):
-        """Rank 1 is gone: the request ends with the pair (or, --mutate kill-hang, waits forever for it)."""
-        if not self.rank1_dead:
-            return
-        if self.a.mutate == "kill-hang":
-            while True:
-                check_gone()
-                time.sleep(0.05)
-        raise RankDead("dsv41: rank 1 is gone (PairBroken)")
-
-    def mem_entry(self, bounds, at):
-        for b, h in bounds:
-            if b == at and h in self.index:
-                return self.mem.get(self.index[h][0])
-        return None
-
-    # ------------------------------------------------------------------ disk tier
-    def point_dir(self, r):
-        return os.path.join(self.roots[r], "points")
-
-    def recover(self):
-        """Each rank on its own, as store.zig's open: temporaries deleted, its manifests parsed into its index."""
-        for r, root in enumerate(self.roots):
-            for sub in ("blocks", "points"):
-                os.makedirs(os.path.join(root, sub), exist_ok=True)
-                for f in os.listdir(os.path.join(root, sub)):
-                    path = os.path.join(root, sub, f)
-                    if f.startswith("."):
-                        os.remove(path)
-                        self.t[r]["dropped_temporaries"] += 1
-                    else:
-                        self.stored[r] += os.path.getsize(path)
-            for f in os.listdir(self.point_dir(r)):
-                if f.endswith(".man"):
-                    try:
-                        man = json.load(open(os.path.join(self.point_dir(r), f)))
-                    except (OSError, ValueError):
-                        continue
-                    self.have[r].add(man["hash"])
-                    self.t[r]["recovered_points"] += 1
-                    if r == 0:
-                        self.disk[man["hash"]] = man
-                    else:
-                        self.disk.setdefault(man["hash"], man)
-
-    def free_bytes(self, r=0):
-        if self.a.disk_free_bytes:
-            return max(0, self.a.disk_free_bytes - self.stored[r])
-        s = os.statvfs(self.roots[r])
-        return s.f_bavail * s.f_frsize
-
-    def need_bytes(self, r, hashes):
-        """What a point would add on rank r (store.zig keep: new blocks, small state, ids, header, 80 B a block)."""
-        new = sum(BLOCK_BYTES for bh in hashes
-                  if not os.path.exists(os.path.join(self.roots[r], "blocks", bh[:32] + ".blk")))
-        return new + SMALL_BYTES + 65 * len(hashes) + 64 + 80 * len(hashes)
-
-    def enqueue_write(self, bounds, at, pictures=False):
-        if not self.a.spill_dir or at < self.a.spill_min_tokens:
-            return
-        if pictures and self.a.mutate == "no-pictures":      # a tier that never writes a point with pictures
-            return
-        h = dict((b, x) for b, x in bounds)[at]
-        if h in self.disk or any(w["hash"] == h for w in self.writes):
-            return
-        hashes = [x for b, x in bounds if b <= at]
-        floor = self.a.spill_min_free_gib * 2 ** 30
-        ranks, needs = [], {}
-        for r in range(2):
-            need = self.need_bytes(r, hashes)
-            if floor + need + self.queued[r] > self.free_bytes(r):     # store.zig floorShort, on an empty store
-                self.t[r]["no_space"] += 1
-                continue
-            ranks.append(r)
-            needs[r] = need
-            self.queued[r] += need
-            self.t[r]["writes_queued"] += 1
-        if not ranks:
-            return
-        self.writes.append({"hash": h, "at": at, "blocks": hashes, "ranks": ranks, "needs": needs, "pictures": pictures})
-        self.c["writes_enqueued"] += 1
-        self.wcond.notify()
-
-    def write_file(self, r, path, data):
-        d, n = os.path.split(path)
-        tmp = os.path.join(d, "." + n + ".tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.rename(tmp, path)
-        with self.lock:
-            self.stored[r] += len(data)
-            self.t[r]["written_bytes"] += len(data)
+            _, old = self.mem.popitem(last=False)
+            for rank in range(2):
+                self.counts[rank]["session_evictions_total"] += 1
+            self.enqueue_write_locked(old)
 
     def writer(self):
         while True:
-            with self.lock:
-                while not self.writes:
-                    self.wcond.wait()
-                job = self.writes[0]
+            with self.condition:
+                self.condition.wait_for(lambda: bool(self.jobs))
+                entry = self.jobs.popleft()
+            start = time.monotonic()
             time.sleep(self.a.write_ms / 1000)
-            man = {"hash": job["hash"], "at": job["at"], "blocks": [], "small": None}
-            for bh in job["blocks"]:
-                data = (bh * (BLOCK_BYTES // 64 + 1)).encode()[:BLOCK_BYTES]
-                man["blocks"].append([bh[:32], len(data), zlib.crc32(data)])
-            small = (job["hash"] * (SMALL_BYTES // 64)).encode()
-            man["small"] = [len(small), zlib.crc32(small)]
-            for r in job["ranks"]:
-                for bh in job["blocks"]:
-                    p = os.path.join(self.roots[r], "blocks", bh[:32] + ".blk")
-                    if not os.path.exists(p):
-                        self.write_file(r, p, (bh * (BLOCK_BYTES // 64 + 1)).encode()[:BLOCK_BYTES])
-                    else:
-                        with self.lock:
-                            self.t[r]["dedup_blocks"] += 1
-                self.write_file(r, os.path.join(self.point_dir(r), job["hash"][:32] + ".ids"), " ".join(job["blocks"]).encode())
-                self.write_file(r, os.path.join(self.point_dir(r), job["hash"][:32] + ".st"), small)
-                time.sleep(self.a.write_ms / 4000)
-                self.write_file(r, os.path.join(self.point_dir(r), job["hash"][:32] + ".man"), json.dumps(man).encode())
+            payload = (entry["key"].encode() * max(64, entry["at"] // 32))[:max(4096, entry["at"] * 2)]
+            meta = json.dumps(entry, separators=(",", ":")).encode()
+            data = struct.pack("<II", len(meta), zlib.crc32(payload)) + meta + payload
+            for rank in range(2):
                 with self.lock:
-                    self.have[r].add(job["hash"])
-                    self.queued[r] -= job["needs"][r]
-                    self.t[r]["writes_committed"] += 1
-                    if job.get("pictures"):
-                        self.t[r]["pictures_kept"] += 1
-            with self.lock:
-                self.writes.pop(0)
-                self.disk[job["hash"]] = man
-
-    def pending(self, r):
-        return sum(1 for w in self.writes if r in w["ranks"] and w["hash"] not in self.have[r])
-
-    def disk_best(self, bounds, beyond):
-        """Rank 0's lookup: its index, in memory (no file is opened)."""
-        best = None
-        for at, h in bounds:
-            if at > beyond and h in self.disk and h in self.have[0]:
-                best = (at, h)
-        return best
-
-    def check_point(self, man, check_gone, flags):
-        """The all-rank presence check (each rank's index), then both ranks' files block by block: returns
-        (counter, rank) of the failure or None."""
-        a = self.a
-        for r in range(2):
-            if man["hash"] not in self.have[r] and a.mutate != "ignore-presence":
-                return "presence_refused", 0
-        for r in range(2):
-            p = os.path.join(self.point_dir(r), man["hash"][:32] + ".st")
-            try:
-                small = open(p, "rb").read()
-            except OSError:
-                return "read_failed", r
-            if len(small) != man["small"][0]:
-                return "size_errors", r
-            if zlib.crc32(small) != man["small"][1]:
-                if a.mutate != "ignore-crc":
-                    return "crc_errors", r
-                flags["corrupt"] = True
-        for i, (name, size, crc) in enumerate(man["blocks"]):
-            check_gone()
-            time.sleep(a.restore_ms_per_block / 1000)
-            with self.lock:
-                self.c["restore_blocks_done"] += 1
-            for r in range(2):
+                    stored = sum(os.path.getsize(self.path(rank, key)) for key in self.disk[rank]
+                                 if os.path.exists(self.path(rank, key)))
+                    room = self.disk_free_total - self.floor - stored
+                if self.disk_free_total and len(data) > max(0, room):
+                    with self.lock:
+                        self.counts[rank]["write_failed_total"] += 1
+                        self.counts[rank]["writes_pending"] -= 1
+                        self.hist[rank]["spill_write_seconds"].append(time.monotonic() - start)
+                    continue
                 try:
-                    data = open(os.path.join(self.roots[r], "blocks", name + ".blk"), "rb").read()
+                    path = self.path(rank, entry["key"])
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(path + ".tmp", path)
+                    with self.lock:
+                        self.disk[rank][entry["key"]] = entry
+                        self.counts[rank]["written_total"] += 1
+                        self.counts[rank]["written_bytes_total"] += len(data)
+                        self.queued.discard(entry["key"])
                 except OSError:
-                    return "read_failed", r
-                if len(data) != size:
-                    return "size_errors", r
-                if zlib.crc32(data) != crc:
-                    if a.mutate != "ignore-crc":
-                        return "crc_errors", r
-                    flags["corrupt"] = True
-        with self.lock:
-            for r in range(2):
-                self.t[r]["reads"] += 1
-        return None
-
-    def forget(self, h):
-        """A damaged point is dropped on every rank (its files and its index entries)."""
-        man = self.disk.pop(h, None)
-        for r in range(2):
-            self.have[r].discard(h)
-        if man:
-            for r in range(2):
-                for ext in (".man", ".st", ".ids"):
-                    try:
-                        os.remove(os.path.join(self.point_dir(r), h[:32] + ext))
-                    except OSError:
-                        pass
-
-    # ------------------------------------------------------------------ one request
-    def run(self, messages, max_tokens, check_gone, emit=None):
-        """Admit, restore, prefill and decode one request; returns the reply dict (emit gets each token)."""
-        a = self.a
-        toks = self.tokens(messages)
-        if (len(toks) + 1 > self.window or len(toks) + min(max_tokens, 32) > self.window + 32) \
-                and a.mutate != "admit-over-window":
-            raise ValueError(f"This server's maximum context length is {self.window} tokens, but the rendered prompt "
-                             f"has {len(toks)} tokens and leaves no room for a reply, which exceeds the context window.")
-        bounds = self.boundaries(toks)
-        restored, flags = False, {}
-        with self.lock:
-            best = self.mem_best(bounds)
-            if best:
-                self.c["memory_hits"] += 1
-                e = self.mem_entry(bounds, best)
-                if e:
-                    self.mem.move_to_end(next(i for i, x in self.mem.items() if x is e))
-            else:
-                self.c["memory_misses"] += 1
-            disk = None
-            if a.spill_dir and a.mutate != "no-disk":
-                self.c["disk_lookups"] += 1
-                disk = self.disk_best(bounds, best)
-                if disk is None:
-                    self.t[0]["compatible_misses"] += 1
-        if disk:
-            at, h = disk
-            with self.lock:
-                self.c["disk_hits"] += 1
-                waiter = self.pending_restores.get(h)
-                if waiter is None:
-                    ev = threading.Event()
-                    self.pending_restores[h] = ev
-                    self.c["restores_begun"] += 1
-                    self.c["restores_active"] += 1
-                    self.c["restore_blocks_total"] += len(self.disk[h]["blocks"])
-                    man = self.disk[h]
-                else:
-                    self.c["restores_shared"] += 1
-                # parked: requests waiting on a restore, the one that reads it and every coalesced one (the engine's
-                # loading + deferred); each leaves it on every way out (done, failed, cancelled)
-                self.c["parked"] += 1
-            if waiter is not None:
-                try:
-                    waiter.wait(600)
+                    with self.lock:
+                        self.counts[rank]["write_failed_total"] += 1
                 finally:
                     with self.lock:
-                        self.c["parked"] -= 1
-                with self.lock:
-                    best = self.mem_best(bounds)
-            else:
-                t0 = time.monotonic()
-                why = None
-                try:
-                    why = self.check_point(man, check_gone, flags)
-                except Gone:
-                    with self.lock:
-                        self.c["restores_cancelled"] += 1
-                        self.c["restores_active"] -= 1
-                        self.c["restore_blocks_total"] -= len(man["blocks"])
-                        self.c["restore_blocks_done"] = 0
-                        self.c["parked"] -= 1
-                        self.pending_restores.pop(h).set()
-                    raise
-                except BaseException:
-                    with self.lock:
-                        self.c["parked"] -= 1
-                    raise
-                with self.lock:
-                    self.c["parked"] -= 1
-                    self.c["restores_active"] -= 1
-                    self.c["restore_blocks_total"] -= len(man["blocks"])
-                    self.c["restore_blocks_done"] = 0
-                    wait_ns = int((time.monotonic() - t0) * 1e9)
-                    self.c["restore_waits"] += 1
-                    self.c["restore_wait_ns"] += wait_ns
-                    self.c["restore_wait_max_ns"] = max(self.c["restore_wait_max_ns"], wait_ns)
-                    if why:
-                        self.t[why[1]][why[0]] += 1
-                        self.c["restores_failed"] += 1
-                        if why[0] != "presence_refused":     # a rank that lacks it: the others keep theirs
-                            self.forget(h)
-                    else:
-                        self.c["disk_hits_committed"] += 1
-                        self.c["restored_tokens"] += at
-                        self.mem_keep(bounds, at)
-                        best = at
-                        restored = True
-                    self.pending_restores.pop(h).set()
-        # placement (KV shard): the parts planner's outcome, simplified (lanes/kv_parts.zig Stats names)
-        part, carried, sid, twin = 0, False, None, 0
-        need = len(toks) + max_tokens
+                        if self.counts[rank]["writes_pending"] > 0:
+                            # a rejected write already returned its pending count
+                            pass
+                        self.hist[rank]["spill_write_seconds"].append(time.monotonic() - start)
+                        self.counts[rank]["writes_pending"] -= 1
+
+    def best_memory(self, bounds):
+        return max((at for at, key in bounds if any(key in dict((h, b) for b, h in e["bounds"])
+                                                       for e in self.mem.values())), default=0)
+
+    def restore(self, bounds, best, check_gone):
+        if not self.roots or self.a.mutate == "no-disk":
+            return best, False
+        candidate = next(((at, key) for at, key in reversed(bounds) if at > best and key in self.disk[0]), None)
+        if not candidate:
+            return best, False
+        at, key = candidate
+        start = time.monotonic()
         with self.lock:
-            if a.kv_shard:
-                e = self.mem_entry(bounds, best) if best else None
-                if e is not None:
-                    part = e["part"]
-                    other = 1 - part
-                    if self.room(part) < need - best:
-                        if a.kv_carry and self.room(other) >= need:
-                            carried, part = True, other
-                        else:
-                            while self.room(part) < need - best and self.evict_one(part):
-                                pass
-                            if self.mem_best(bounds) < best:
-                                best = 0
-                else:
-                    part = min((0, 1), key=lambda p: (self.live(p), p))     # simplified: fewer live, then part 0
-                    if self.room(part) < need:
-                        part = self.make_room(part, need)
-                    if a.kv_twins and len(toks) >= a.twin_min and self.room(1 - part) >= len(toks):
-                        twin = len(toks)
-                        self.k["twins_made"] += 1
-                        self.twin[1 - part] += twin
-                sid = self.next_sid
-                self.next_sid += 1
-                if carried:      # counted at admission; the destination is held while the rows cross
-                    self.k["carries"] += 1
-                    self.k["carry_pressure"] += 1
-                    self.k["moved_tokens"] += best
-                    self.k["moved_bytes"] += best * KV_BYTES_PER_TOKEN
-                    self.k["copies"] += 1
-                    self.k["copy_bytes"] += best * KV_BYTES_PER_TOKEN
-                    self.hold[part] += need
-                else:
-                    self.streams[sid] = {"part": part, "need": need}
-                self.k["plans"] += 1
-        # --serial-prefill (not with --kv-shard): the native admission, one prompt pass at a time; the cache is looked
-        # up again once the pass before this one has kept its state (released after the keep, or when the request ends)
-        gated = a.serial_prefill and self.prefill_gate.acquire()
+            self.phase = "restore"
+            for counts in self.counts:
+                counts["restores_active"] += 1
         try:
-            if gated:
-                with self.lock:
-                    best = max(best, self.mem_best(bounds))
-            if carried:
-                held = True
-                try:
-                    for _ in range(max(1, best // a.grid)):
-                        self.check_rank1(check_gone)
-                        check_gone()
-                        time.sleep(a.carry_ms / 1000)
+            for rank in range(2):
+                if key not in self.disk[rank]:
                     with self.lock:
-                        self.hold[part] -= need
-                        held = False
-                        self.streams[sid] = {"part": part, "need": need}
-                finally:
-                    if held and a.mutate != "leak-hold":
-                        with self.lock:
-                            self.hold[part] -= need
-            if a.kv_shard and (not twin or a.mutate == "twin-fetch") and len(toks) > best:
-                with self.lock:
-                    rows = len(toks) - best
-                    chunks = -(-rows // a.grid)
-                    self.k["prompt_fetches"] += chunks
-                    self.k["prompt_syncs"] += chunks
-                    self.k["prompt_rows"] += rows
-                    self.k["prompt_picks"] += 2 * rows
-                    self.k["prompt_bytes"] += rows * KV_BYTES_PER_TOKEN
-            # prefill what is not cached
+                        self.counts[rank]["load_unfit_total"] += 1
+                    return best, False
+                path = self.path(rank, key)
+                try:
+                    with open(path, "rb") as f:
+                        data = bytearray()
+                        while True:
+                            block = f.read(4096)
+                            if not block:
+                                break
+                            data.extend(block)
+                            with self.lock:
+                                self.counts[rank]["loaded_bytes_total"] += len(block)
+                            check_gone()
+                            time.sleep(self.a.restore_ms_per_block / 1000)
+                    if self.a.mutate != "ignore-crc":
+                        self.read_file(path)
+                except ValueError as e:
+                    with self.lock:
+                        self.counts[rank]["crc_failed_total" if str(e) == "crc" else "load_failed_total"] += 1
+                    return best, False
+                except OSError:
+                    with self.lock:
+                        self.counts[rank]["load_failed_total"] += 1
+                    return best, False
             with self.lock:
-                self.c["cached_tokens"] += best
-                self.c["computed_tokens"] += len(toks) - best
-            time.sleep((len(toks) - best) * a.prefill_us_per_token / 1e6)
-            check_gone()
-            with self.lock:
-                if twin:         # borrowed twins go back at the first decode round
-                    self.twin[1 - part] -= twin
-                    twin = 0
-                keep_at = bounds[-1][0] if bounds else 0
-                if keep_at:      # in the part the stream is in now (a live move may have taken it)
-                    self.mem_keep(bounds, keep_at, self.streams.get(sid, {"part": part})["part"])
-                    self.enqueue_write(bounds, keep_at, any(t.startswith("<picture:") for t in toks[:keep_at]))
-            if gated:            # the next prompt pass may start: decode runs beside it
-                gated = False
-                self.prefill_gate.release()
-            # decode
-            salt = ""
-            if (restored and a.mutate == "restore-wrong") or flags.get("corrupt"):
-                salt = "restored-differently"
-            with self.lock:
-                self.active += 1
-                if self.active > 4 and a.mutate == "conc-wrong":
-                    salt = "crowded"
-                if a.kv_shard and self.streams.get(sid, {"part": part})["part"] == 1 and a.mutate == "shard-wrong":
-                    salt = "part1"
-            try:
-                out, ph = self.reply(toks, max_tokens, salt)
-                found = re.findall(r"SPECIAL ENTRY: (\w+) secret value is (\d+)", " ".join(toks))
-                if found:       # a needle prompt: answer it, as a model that read the whole prompt would
-                    out = json.dumps({k: v for k, v in found}).split(" ")
-                with self.slots:
-                    for tk in out:
-                        check_gone()
-                        self.check_rank1(check_gone)
-                        time.sleep(a.decode_ms_per_token / 1000)
-                        with self.lock:
-                            if a.kv_shard:
-                                self.k["owner_rounds" if a.kv_decode == "owner" else "fetch_rounds"] += 1
-                        if emit:
-                            emit(tk + " ")
-            finally:
-                with self.lock:
-                    self.active -= 1
+                for counts in self.counts:
+                    counts["loaded_total"] += 1
+                    counts["loaded_tokens_total"] += at
+                    counts["session_resumes_nvme_total"] += 1
+            return at, True
         finally:
             with self.lock:
-                if a.kv_shard:
-                    self.streams.pop(sid, None)
-                    if twin:
-                        self.twin[1 - part] -= twin
-            if gated:
-                self.prefill_gate.release()
-        text = " ".join(out) + " "
-        tf = {"cached_tokens": best, "prefill_seconds": round((len(toks) - best) * a.prefill_us_per_token / 1e6, 4)}
-        if a.mutate != "no-token-sha":
-            tf["token_sha"] = sha(text)
-        if a.kv_shard:
-            tf["part"] = part
-        return {"text": text, "prompt_tokens": len(toks), "completion_tokens": len(out), "cached": best,
-                "finish": "length" if len(out) >= max_tokens else "stop", "tensorfold": tf}
+                for rank in range(2):
+                    self.counts[rank]["restores_active"] -= 1
+                    self.hist[rank]["spill_restore_seconds"].append(time.monotonic() - start)
 
-    # ------------------------------------------------------------------ status
-    def cache_stats(self):
-        on = bool(self.a.spill_dir or self.a.serial_prefill or self.a.kv_shard)
-        if not on:
-            return None
-        pc = {k: self.c[k] for k in ("memory_hits", "memory_misses", "kept", "evicted", "refused", "failed",
-                                      "disk_lookups", "disk_hits", "disk_hits_committed", "restores_begun",
-                                      "restores_shared", "restores_failed", "restores_cancelled", "restores_dropped",
-                                      "restores_active", "restore_blocks_done", "restore_blocks_total",
-                                      "restored_tokens", "restore_waits", "restore_wait_ns", "restore_wait_max_ns",
-                                      "writes_enqueued", "parked",
-                                      "cached_tokens", "computed_tokens")}
-        pc["entries"] = len(self.mem)
-        if self.a.spill_dir:      # the engine's shape: one object per rank, rank first
-            ranks = []
-            for r in range(2):
-                sp = {"rank": r}
-                sp.update({k: self.t[r][k] for k in SPILL_FIELDS})
-                sp.update(points=len(self.have[r]), stored_bytes=self.stored[r], cap_bytes=200 * 2 ** 30,
-                          disk_free_bytes=self.free_bytes(r), writes_pending=self.pending(r),
-                          blocks=len(os.listdir(os.path.join(self.roots[r], "blocks"))))
-                ranks.append(sp)
-            pc["spill"] = ranks
-        return pc
-
-    def health(self):
-        h = {"status": "ok", "model": self.a.model, "model_ids": [self.a.model], "max_batch_size": self.a.parallel,
-             "warming": False,
-             "live": {"connections": self.active, "waiting": 0}}
+    def run(self, messages, max_tokens, check_gone, emit=None):
+        tokens = self.tokens(messages)
+        if len(tokens) + 1 > self.a.context and self.a.mutate != "admit-over-window":
+            raise ValueError("context_length_exceeded: maximum context length " + str(self.a.context))
         with self.lock:
-            pc = self.cache_stats()
-            if pc is not None:
-                h["chats_continued"] = 0
-                h["chats_continued_prefill_tokens"] = 0
-                h["prompt_cache"] = pc
-            if self.a.kv_shard:
-                ks = {k: (2 if k == "parts" else self.part_size if k == "part_rows" else self.k[k]) for k in KV_FIELDS}
-                ks["per_part"] = [{"part": p, "free": max(0, self.room(p)), "live_rows": self.live_rows(p),
-                                   # the fake overcommits a part (sequential fillers press one): its kept rows
-                                   # are reported as what the part can hold beside the rest, as a real part would
-                                   "kept_rows": max(0, min(self.kept_rows[p], self.part_size - self.live_rows(p)
-                                                           - self.twin[p] - self.hold[p])), "twin_rows": self.twin[p],
-                                   "hold_rows": self.hold[p], "live": self.live(p)} for p in (0, 1)]
-                h["kv_shard"] = ks
-        return h
+            self.active += 1
+            concurrent = self.active
+            self.work["requests_started_total"] += 1
+        gate = self.a.serial_prefill
+        if gate:
+            self.gate.acquire()
+        outcome = "error"
+        try:
+            bounds = self.boundaries(tokens)
+            with self.lock:
+                best = self.best_memory(bounds)
+                if best:
+                    for counts in self.counts:
+                        counts["session_resumes_ram_total"] += 1
+            best, restored = self.restore(bounds, best, check_gone)
+            with self.lock:
+                self.phase = "prefill"
+                self.work["prefill_compute"] += len(tokens) - best
+                self.work["prefill_cache"] += best
+            time.sleep((len(tokens) - best) * self.a.prefill_us_per_token / 1e6)
+            check_gone()
+            with self.lock:
+                self.retain(bounds)
+            if gate:
+                self.gate.release()
+                gate = False
+            salt = "wrong" if restored and self.a.mutate == "restore-wrong" or concurrent > 4 and self.a.mutate == "conc-wrong" else ""
+            digest = C.sha("\0".join(tokens) + str(max_tokens) + salt)
+            ids = [int(digest[(i * 2) % 60:(i * 2) % 60 + 2], 16) % len(WORDS)
+                   for i in range(max(1, min(max_tokens, 12 + int(digest[:2], 16) % 20)))]
+            output = [WORDS[i] for i in ids]
+            secrets = re.findall(r"SPECIAL ENTRY: (\w+) secret value is (\d+)", " ".join(tokens))
+            if secrets:
+                output = json.dumps(dict(secrets)).split()
+                ids = [int(C.sha(s)[:8], 16) for s in output]
+            with self.lock:
+                self.phase = "decode"
+            for word in output:
+                check_gone()
+                time.sleep(self.a.decode_ms_per_token / 1000)
+                if emit:
+                    emit(word + " ")
+            with self.lock:
+                self.work["decode"] += len(ids)
+            outcome = "length" if len(ids) >= max_tokens else "stop"
+            tf = {"cached_tokens": best, "prefill_seconds": (len(tokens) - best) * self.a.prefill_us_per_token / 1e6}
+            if self.a.mutate != "no-token-sha":
+                tf["token_sha256"] = hashlib.sha256(b"".join(struct.pack("<I", i) for i in ids)).hexdigest()
+                if self.a.mutate == "short-token-sha":
+                    tf["token_sha256"] = tf["token_sha256"][:16]
+            return {"text": " ".join(output) + " ", "prompt_tokens": len(tokens), "completion_tokens": len(ids),
+                    "cached": best, "finish": outcome, "tensorfold": tf}
+        except Gone:
+            outcome = "cancelled"
+            raise
+        finally:
+            if gate:
+                self.gate.release()
+            with self.lock:
+                self.active -= 1
+                self.work["finished_" + outcome] += 1
+                self.last_work = time.time_ns()
+                self.phase = "idle" if not self.active else "decode"
 
-    def metrics(self):
-        h = self.health()
+    def snapshot(self, rank):
+        with self.lock:
+            now = time.time_ns()
+            counts = self.counts[rank]
+            features = ["unsupported"] * len(C.FEATURES)
+            for feature in ("sessions", "resource"):
+                features[C.FEATURES.index(feature)] = "active"
+            features[C.FEATURES.index("spill")] = "active" if self.roots else "disabled"
+            features[C.FEATURES.index("logical_pool")] = "active" if rank == 0 else "unsupported"
+            session = {"ram_entries": len(self.mem), "ram_bounded_bytes": len(self.mem) * 1024,
+                       "ram_kv_bytes": sum(e["at"] * 2 for e in self.mem.values()),
+                       "resumes_ram_total": counts["session_resumes_ram_total"],
+                       "resumes_nvme_total": counts["session_resumes_nvme_total"],
+                       "evictions_total": counts["session_evictions_total"], "drops_total": 0, "covered_drops_total": 0}
+            spill = None
+            if self.roots:
+                stored = sum(os.path.getsize(self.path(rank, key)) for key in self.disk[rank]
+                             if os.path.exists(self.path(rank, key)))
+                spill = {name: counts[name] for name in C.SPILL_FIELDS}
+                spill.update(budget_bytes=64 * 2 ** 30, charged_bytes=stored, stored_bytes=stored,
+                             entries=len(self.disk[rank]),
+                             disk_free_bytes=max(0, self.disk_free_total - self.floor - stored),
+                             disk_free_sampled_at_ns=now)
+                spill.update({"recovery_" + outcome + "_total": counts["recovery_" + outcome + "_total"]
+                              for outcome in ("recovered", "rejected", "invalid")})
+            if self.a.mutate == "missing-spill":
+                spill = None
+            return {"rank": rank, "world": 2, "sampled_at_ns": now, "last_work_ns": self.last_work,
+                    "phase": self.phase, "features": features, "sessions": session, "spill": spill,
+                    "resource": {"device_held_bytes": 4096, "device_peak_bytes": 8192, "process_rss_bytes": 16384,
+                                 "sampled_at_ns": now, "memory_floor_bytes": None, "memory_headroom_bytes": None,
+                                 "allocation_failures_total": None, "admission_failures_total": None},
+                    "graph": None, "engram": None, "transport": None, "vision": None, "startup": None}
+
+    def load(self):
+        s = self.snapshot(0)
+        return {"model": self.a.model, "running": self.active, "waiting": self.waiting,
+                "pool": {"capacity": self.a.pool, "available": self.a.pool,
+                         "reclaimable": 0, "promised": 0}, "telemetry": s}
+
+    def metrics(self, rank):
+        s = self.snapshot(rank)
         lines = []
-
-        def put(name, v):
-            lines.append(f"# TYPE tensorfold:{name} counter\ntensorfold:{name} {v}")
-        if "prompt_cache" in h:
-            for k, v in h["prompt_cache"].items():
-                if not isinstance(v, list):
-                    put("prompt_cache_" + k, v)
-            for k in SPILL_FIELDS if isinstance(h["prompt_cache"].get("spill"), list) else ():
-                lines.append(f"# TYPE tensorfold:spill_{k} counter")
-                lines.extend(f'tensorfold:spill_{k}{{rank="{o["rank"]}"}} {o[k]}' for o in h["prompt_cache"]["spill"])
-        ks = h.get("kv_shard")
-        if ks:           # metrics.zig kvPartFamilies: every counter (parts, part_rows gauges), then every part's rows
-            for k in KV_FIELDS:
-                lines.append(f"# TYPE tensorfold:kv_shard_{k} {'gauge' if k in KV_GAUGES else 'counter'}\n"
-                             f"tensorfold:kv_shard_{k} {ks[k]}")
-            for row in KV_PART_FIELDS:
-                lines.append(f"# TYPE tensorfold:kv_shard_part_{row} gauge")
-                lines.extend(f'tensorfold:kv_shard_part_{row}{{part="{o["part"]}"}} {o[row]}' for o in ks["per_part"])
+        families = {}
+        def family(name, kind):
+            if name not in families:
+                families[name] = kind
+                lines.append("# HELP tensorfold:" + name + " TensorFold " + name + " fixture.")
+                lines.append("# TYPE tensorfold:" + name + " " + kind)
+            elif families[name] != kind:
+                raise RuntimeError(f"fake metric family {name} kind changed {families[name]} -> {kind}")
+        def sample(name, value, labels=None):
+            lines.append("tensorfold:" + C.metric_key(name, labels) + " " + str(value))
+        def put(name, value, labels=None, kind="gauge"):
+            family(name, kind)
+            sample(name, value, labels)
+        def histogram(name, observations, labels):
+            family(name, "histogram")
+            for bound in (0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
+                          0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0):
+                sample(name + "_bucket", sum(x <= bound for x in observations), {**labels, "le": bound})
+            sample(name + "_bucket", len(observations), {**labels, "le": "+Inf"})
+            sample(name + "_sum", sum(observations), labels)
+            sample(name + "_count", len(observations), labels)
+        identity = 0 if rank == 1 and self.a.mutate == "wrong-rank" else rank
+        put("rank_info", 1, {"rank": identity, "world": 2})
+        put("telemetry_snapshot_timestamp_seconds", s["sampled_at_ns"] / 1e9, {"rank": rank})
+        put("telemetry_last_work_timestamp_seconds", s["last_work_ns"] / 1e9, {"rank": rank})
+        put("telemetry_phase_info", 1, {"rank": rank, "phase": s["phase"]})
+        family("telemetry_feature_info", "gauge")
+        for feature, state in zip(C.FEATURES, s["features"]):
+            sample("telemetry_feature_info", 1, {"rank": rank, "feature": feature, "state": state})
+        for field, value in s["sessions"].items():
+            name = {"ram_bounded_bytes": "session_bounded_bytes", "ram_kv_bytes": "session_kv_bytes"}.get(field, "session_" + field)
+            if field.startswith("resumes_"):
+                put("session_resumes_total", value, {"rank": rank, "tier": field.split("_")[1]}, "counter")
+            else:
+                put(name, value, {"rank": rank}, "counter" if name.endswith("_total") else "gauge")
+        if s["spill"] is not None:
+            for name in C.SPILL_FIELDS:
+                put("spill_" + name, s["spill"][name], {"rank": rank}, "counter" if name.endswith("_total") else "gauge")
+            put("spill_disk_free_sample_timestamp_seconds", s["spill"]["disk_free_sampled_at_ns"] / 1e9, {"rank": rank})
+            family("spill_recovery_total", "counter")
+            for outcome in ("recovered", "rejected", "invalid"):
+                sample("spill_recovery_total", s["spill"]["recovery_" + outcome + "_total"], {"rank": rank, "outcome": outcome})
+            for name, observations in self.hist[rank].items():
+                histogram(name, observations, {"rank": rank})
+        for name, value in s["resource"].items():
+            if value is not None:
+                put("resource_sample_timestamp_seconds" if name == "sampled_at_ns" else name,
+                    value / 1e9 if name == "sampled_at_ns" else value, {"rank": rank})
+        if rank == 0:
+            put("requests_running", self.active)
+            put("requests_waiting", self.waiting)
+            put("requests_started_total", self.work["requests_started_total"], kind="counter")
+            family("requests_finished_total", "counter")
+            for outcome in ("stop", "length", "cancelled", "error"):
+                sample("requests_finished_total", self.work["finished_" + outcome], {"outcome": outcome})
+            family("scheduler_tokens_total", "counter")
+            for mode in ("prefill_compute", "prefill_cache", "decode"):
+                sample("scheduler_tokens_total", self.work[mode], {"mode": mode})
+            if self.a.mutate != "missing-pool":
+                for field in C.POOL_FIELDS:
+                    put("kv_pool_" + field + "_tokens", self.a.pool if field in ("capacity", "available") else 0, {"pool": "main"})
+            put("kv_capacity_mode", 1, {"mode": "paged"})
         return "\n".join(lines) + "\n"
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-
-    def server_bind(self):          # no getfqdn: a reverse lookup can hang for seconds without DNS
+    def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    fake: Fake = None
-
-    def log_message(self, *a):
+    def log_message(self, *args):
         pass
 
-    def send(self, code, obj, ctype="application/json"):
+    def send(self, code, obj, content_type="application/json"):
         data = obj.encode() if isinstance(obj, str) else json.dumps(obj).encode()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
+    def authorized(self):
+        key = self.server.key
+        if key and not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + key):
+            self.send(401, {"error": "unauthorized"})
+            return False
+        return True
+
     def gone(self):
         try:
-            r, _, _ = select.select([self.connection], [], [], 0)
-            if r and self.connection.recv(1, socket.MSG_PEEK) == b"":
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            if ready and self.connection.recv(1, socket.MSG_PEEK) == b"":
                 raise Gone()
         except (OSError, ValueError):
             raise Gone()
 
     def do_GET(self):
-        f = self.fake
-        if self.path == "/health":
-            self.send(200, f.health())
-        elif self.path == "/metrics":
-            self.send(200, f.metrics(), "text/plain")
+        if not self.authorized():
+            return
+        f, rank = self.server.fake, self.server.rank
+        if self.path in ("/metrics", "/v1/metrics") and (rank == 0 or self.path == "/metrics"):
+            self.send(200, f.metrics(rank), "text/plain; version=0.0.4")
+        elif self.path == "/readyz" and rank == 1:
+            s = f.snapshot(rank)
+            self.send(200, {"ready": True, **{k: s[k] for k in ("rank", "world", "phase", "sampled_at_ns", "last_work_ns")}})
+        elif rank != 0:
+            self.send(404, {"error": "not found"})
+        elif self.path == "/health":
+            self.send(200, {"status": "ok"})
+        elif self.path in ("/v1/load", "/v1/memory"):
+            self.send(200, f.load())
         elif self.path == "/v1/models":
-            self.send(200, {"object": "list", "data": [{"id": f.a.model, "object": "model", "owned_by": "tensorfold"}]})
+            self.send(200, {"object": "list", "data": [{"id": f.a.model, "object": "model"}]})
         else:
             self.send(404, {"error": "not found"})
 
     def do_POST(self):
-        f = self.fake
-        n = int(self.headers.get("Content-Length") or 0)
+        if not self.authorized():
+            return
+        if self.server.rank != 0:
+            return self.send(405, {"error": "read-only"})
+        f = self.server.fake
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         except ValueError:
-            return self.send(400, {"error": {"message": "bad json"}})
-        if self.path == "/fake/stop":
-            os._exit(0)
-        if self.path == "/fake/kill-rank1":     # rank 1 killed: in-flight requests fail, then rank 0 exits
-            f.rank1_dead = True
-            if f.a.mutate != "kill-hang":
-                threading.Timer(1.0, lambda: os._exit(1)).start()
-            return self.send(200, {"killed": "rank1"})
+            return self.send(400, {"error": "invalid JSON"})
         if self.path == "/tokenize":
-            return self.send(200, {"count": len(f.tokens(body.get("messages") or [])), "max_model_len": f.window})
+            return self.send(200, {"count": len(f.tokens(body.get("messages", []))), "max_model_len": f.a.context})
         if self.path != "/v1/chat/completions":
             return self.send(404, {"error": "not found"})
-        messages, max_tokens = body.get("messages") or [], int(body.get("max_tokens") or 64)
-        if body.get("stream"):
-            return self.stream(messages, max_tokens, body)
-        try:
-            r = f.run(messages, max_tokens, self.gone)
-        except ValueError as e:
-            return self.send(400, {"error": {"message": str(e), "type": "invalid_request_error",
-                                             "code": "context_length_exceeded"}})
-        except Gone:
-            self.close_connection = True
-            return
-        except RankDead as e:
-            return self.send(500, {"error": {"message": str(e), "type": "server_error"}})
-        self.send(200, {"id": "fake", "object": "chat.completion", "model": f.a.model,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": r["text"]},
-                                     "finish_reason": r["finish"]}],
-                        "usage": {"prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
-                                  "total_tokens": r["prompt_tokens"] + r["completion_tokens"],
-                                  "prompt_tokens_details": {"cached_tokens": r["cached"]}},
-                        "tensorfold": r["tensorfold"]})
-
-    def stream(self, messages, max_tokens, body):
-        f = self.fake
-        started = []
-
+        started = False
         def chunk(obj):
             data = b"data: " + json.dumps(obj).encode() + b"\n\n"
             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
             self.wfile.flush()
-
-        def head():
+        def emit(text):
+            nonlocal started
             if not started:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                started.append(1)
-
-        def emit(piece):
-            head()
+                started = True
             try:
-                chunk({"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+                chunk({"choices": [{"delta": {"content": text}, "finish_reason": None}]})
             except OSError:
                 raise Gone()
         try:
-            r = f.run(messages, max_tokens, self.gone, emit)
+            row = f.run(body.get("messages", []), int(body.get("max_tokens", 64)), self.gone,
+                        emit if body.get("stream") else None)
+            usage = {"prompt_tokens": row["prompt_tokens"], "completion_tokens": row["completion_tokens"],
+                     "prompt_tokens_details": {"cached_tokens": row["cached"]}}
+            if body.get("stream"):
+                chunk({"choices": [{"delta": {}, "finish_reason": row["finish"]}], "usage": usage, "tensorfold": row["tensorfold"]})
+                data = b"data: [DONE]\n\n"
+                self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
+                self.wfile.flush()
+            else:
+                self.send(200, {"choices": [{"message": {"content": row["text"]}, "finish_reason": row["finish"]}],
+                                "usage": usage, "tensorfold": row["tensorfold"]})
         except ValueError as e:
             if not started:
-                return self.send(400, {"error": {"message": str(e)}})
-            return
-        except Gone:
-            self.close_connection = True
-            return
-        except RankDead as e:
-            if not started:
-                return self.send(500, {"error": {"message": str(e)}})
-            self.close_connection = True
-            return
-        try:
-            head()
-            chunk({"choices": [{"index": 0, "delta": {}, "finish_reason": r["finish"]}]})
-            chunk({"choices": [], "usage": {"prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
-                                            "prompt_tokens_details": {"cached_tokens": r["cached"]}},
-                   "tensorfold": r["tensorfold"]})
-            data = b"data: [DONE]\n\n"
-            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
-            self.wfile.flush()
-        except OSError:
+                self.send(400, {"error": str(e)})
+        except (Gone, OSError):
             self.close_connection = True
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18888)
-    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--worker-port", type=int, default=0)
+    ap.add_argument("--api-key-file")
+    ap.add_argument("--metrics-key-file")
+    ap.add_argument("--model", default=C.DEFAULT_MODEL)
+    ap.add_argument("--context", type=int, default=1048576)
+    ap.add_argument("--pool", type=int, default=0)
     ap.add_argument("--parallel", type=int, default=8)
-    ap.add_argument("--context", type=int, default=1048576, help="the window one request may use")
-    ap.add_argument("--pool", type=int, default=0, help="total pool positions (default: the context)")
-    ap.add_argument("--kv-shard", action="store_true")
-    ap.add_argument("--twin-min", type=int, default=16384)
-    ap.add_argument("--kv-carry", type=int, default=1, choices=(0, 1), help="carries and live moves (TF_DS_KV_SHARD_CARRY)")
-    ap.add_argument("--kv-twins", type=int, default=1, choices=(0, 1), help="borrowed twins (TF_DS_KV_SHARD_TWINS)")
-    ap.add_argument("--kv-decode", default="fetch", choices=("fetch", "owner"))
-    ap.add_argument("--carry-ms", type=float, default=30, help="per 2048 carried tokens")
     ap.add_argument("--grid", type=int, default=2048)
     ap.add_argument("--window", type=int, default=128)
     ap.add_argument("--mem-points", type=int, default=8)
     ap.add_argument("--spill-dir")
     ap.add_argument("--spill-dir-rank1")
-    ap.add_argument("--spill-min-tokens", type=int, default=8192)
-    ap.add_argument("--spill-min-free-gib", type=float, default=0)
-    ap.add_argument("--disk-free-bytes", type=int, default=0, help="simulate a disk this big (less what each rank "
-                                                                   "stores); 0: statvfs")
-    ap.add_argument("--startup-log", help="append rank 0's start-up pool line here")
+    ap.add_argument("--spill-min-tokens", type=int, default=1024)
     ap.add_argument("--write-ms", type=float, default=40)
     ap.add_argument("--restore-ms-per-block", type=float, default=15)
-    ap.add_argument("--serial-prefill", action="store_true", help="one prompt pass at a time (the native admission)")
+    ap.add_argument("--disk-free-bytes", type=int, default=10 ** 12)
+    ap.add_argument("--spill-min-free-gib", type=float, default=0.0)
+    ap.add_argument("--serial-prefill", action="store_true")
     ap.add_argument("--prefill-us-per-token", type=float, default=20)
     ap.add_argument("--decode-ms-per-token", type=float, default=2)
     ap.add_argument("--mutate", default="", choices=("", "restore-wrong", "no-disk", "ignore-crc", "conc-wrong",
-                                                     "shard-wrong", "no-token-sha", "ignore-presence",
-                                                     "admit-over-window", "leak-hold", "twin-fetch", "kill-hang",
-                                                     "no-pictures"))
+                    "no-token-sha", "short-token-sha", "admit-over-window", "missing-pool", "missing-spill", "wrong-rank"))
     a = ap.parse_args()
     a.pool = a.pool or a.context
-    if a.serial_prefill and a.kv_shard:
-        ap.error("--serial-prefill does not model KV placement: not with --kv-shard")
-    Handler.fake = Fake(a)
-    srv = Server((a.host, a.port), Handler)
-    print(f"fake_server: http://{a.host}:{a.port} spill={a.spill_dir} serial_prefill={a.serial_prefill} "
-          f"kv_shard={a.kv_shard} mutate={a.mutate or 'none'}", flush=True)
-    srv.serve_forever()
+    fake = Fake(a)
+    def listener(port, rank, key):
+        server = Server((a.host, port), Handler)
+        server.fake, server.rank, server.key = fake, rank, key
+        return server
+    if a.worker_port:
+        worker = listener(a.worker_port, 1, C.file_key(a.metrics_key_file, "--metrics-key-file"))
+        threading.Thread(target=worker.serve_forever, daemon=True).start()
+    server = listener(a.port, 0, C.file_key(a.api_key_file, "--api-key-file"))
+    print(f"fake_server: head={a.port} worker={a.worker_port} mutate={a.mutate or 'none'}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

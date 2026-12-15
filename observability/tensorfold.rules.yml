@@ -1,0 +1,80 @@
+# Rates are computed per counter series before aggregation, so individual process resets are handled.
+# Head-owned logical work/capacity is never summed across TP ranks. Ratios with idle/zero denominators
+# are deliberately absent, not clamped into a fabricated 0% or 100% measurement.
+groups:
+  - name: tensorfold-logical
+    rules:
+      - record: tensorfold:output_tokens_per_second:rate5m
+        expr: sum by (cluster) (rate(tensorfold:scheduler_tokens_total{job="tensorfold-api",mode="decode"}[5m]))
+      - record: tensorfold:prefill_compute_tokens_per_second:rate5m
+        expr: sum by (cluster) (rate(tensorfold:scheduler_tokens_total{job="tensorfold-api",mode="prefill_compute"}[5m]))
+      - record: tensorfold:prefill_cache_tokens_per_second:rate5m
+        expr: sum by (cluster) (rate(tensorfold:scheduler_tokens_total{job="tensorfold-api",mode="prefill_cache"}[5m]))
+      - record: tensorfold:prefill_cache_efficiency:ratio5m
+        expr: |
+          sum by (cluster) (rate(tensorfold:scheduler_tokens_total{job="tensorfold-api",mode="prefill_cache"}[5m]))
+          / (sum by (cluster) (rate(tensorfold:scheduler_tokens_total{job="tensorfold-api",mode=~"prefill_compute|prefill_cache"}[5m])) > 0)
+      - record: tensorfold:request_failures_per_second:rate5m
+        expr: sum by (cluster, reason) (rate(tensorfold:request_failures_total{job="tensorfold-api"}[5m]))
+      - record: tensorfold:request_refusals_per_second:rate5m
+        expr: sum by (cluster, reason) (rate(tensorfold:request_refusals_total{job="tensorfold-api"}[5m]))
+      - record: tensorfold:terminal_error_fraction:ratio5m
+        expr: |
+          sum by (cluster) (rate(tensorfold:requests_finished_total{job="tensorfold-api",outcome="error"}[5m]))
+          / (sum by (cluster) (rate(tensorfold:requests_finished_total{job="tensorfold-api"}[5m])) > 0)
+      - record: tensorfold:requests_queued
+        expr: sum by (cluster) (tensorfold:requests_waiting{job="tensorfold-api"})
+      - record: tensorfold:queue_pressure:ratio
+        expr: |
+          sum by (cluster) (tensorfold:requests_waiting{job="tensorfold-api"})
+          / (sum by (cluster) (tensorfold:requests_waiting{job="tensorfold-api"} + tensorfold:requests_running{job="tensorfold-api"}) > 0)
+      - record: tensorfold:restore_fallbacks_per_second:rate5m
+        expr: sum by (cluster) (rate(tensorfold:restore_fallbacks_total{job="tensorfold-api"}[5m]))
+      - record: tensorfold:restore_fallback_fraction:ratio5m
+        expr: |
+          sum by (cluster) (rate(tensorfold:restore_fallbacks_total{job="tensorfold-api"}[5m]))
+          / (sum by (cluster) (rate(tensorfold:requests_started_total{job="tensorfold-api"}[5m])) > 0)
+      - record: tensorfold:logical_pool_available:ratio
+        expr: |
+          tensorfold:kv_pool_available_tokens{job="tensorfold-api"}
+          / (tensorfold:kv_pool_capacity_tokens{job="tensorfold-api"} > 0)
+      - record: tensorfold:spec_acceptance:ratio5m
+        expr: |
+          sum by (cluster, source) (rate(tensorfold:spec_accepted_tokens_total{job="tensorfold-api"}[5m]))
+          / (sum by (cluster, source) (rate(tensorfold:spec_verified_tokens_total{job="tensorfold-api"}[5m])) > 0)
+      - record: tensorfold:itl_seconds:p50
+        expr: histogram_quantile(0.50, sum by (cluster, le) (rate(tensorfold:inter_token_latency_seconds_bucket{job="tensorfold-api"}[5m])))
+      - record: tensorfold:itl_seconds:p90
+        expr: histogram_quantile(0.90, sum by (cluster, le) (rate(tensorfold:inter_token_latency_seconds_bucket{job="tensorfold-api"}[5m])))
+      - record: tensorfold:itl_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, le) (rate(tensorfold:inter_token_latency_seconds_bucket{job="tensorfold-api"}[5m])))
+      - record: tensorfold:ttft_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, le) (rate(tensorfold:time_to_first_token_seconds_bucket{job="tensorfold-api"}[5m])))
+      - record: tensorfold:e2e_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, le) (rate(tensorfold:request_latency_seconds_bucket{job="tensorfold-api"}[5m])))
+      - record: tensorfold:queue_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, le) (rate(tensorfold:request_queue_seconds_bucket{job="tensorfold-api"}[5m])))
+  - name: tensorfold-rank-physical
+    rules:
+      - record: tensorfold:spill_fill:ratio
+        expr: |
+          tensorfold:spill_charged_bytes{job=~"tensorfold-api|tensorfold-rank"}
+          / (tensorfold:spill_budget_bytes{job=~"tensorfold-api|tensorfold-rank"} > 0)
+      - record: tensorfold:spill_restore_errors_per_second:rate5m
+        expr: |
+          sum by (cluster, node, rank) (rate(tensorfold:spill_crc_failed_total{job=~"tensorfold-api|tensorfold-rank"}[5m]))
+          + sum by (cluster, node, rank) (rate(tensorfold:spill_load_failed_total{job=~"tensorfold-api|tensorfold-rank"}[5m]))
+      - record: tensorfold:spill_restore_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, node, rank, le) (rate(tensorfold:spill_restore_seconds_bucket{job=~"tensorfold-api|tensorfold-rank"}[5m])))
+      - record: tensorfold:spill_write_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, node, rank, le) (rate(tensorfold:spill_write_seconds_bucket{job=~"tensorfold-api|tensorfold-rank"}[5m])))
+      - record: tensorfold:tp_wait_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, node, rank, le) (rate(tensorfold:tp_wait_seconds_bucket{job=~"tensorfold-api|tensorfold-rank"}[5m])))
+  - name: tensorfold-vision
+    rules:
+      - record: tensorfold:vision_encoder_requests_per_second:rate5m
+        expr: sum by (cluster, node, kind, outcome) (rate(tensorfold:vision_encoder_requests_total{job="tensorfold-vision"}[5m]))
+      - record: tensorfold:vision_encode_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, node, le) (rate(tensorfold:vision_encode_seconds_bucket{job="tensorfold-vision"}[5m])))
+      - record: tensorfold:video_decode_seconds:p99
+        expr: histogram_quantile(0.99, sum by (cluster, node, le) (rate(tensorfold:video_decode_seconds_bucket{job="tensorfold-vision"}[5m])))

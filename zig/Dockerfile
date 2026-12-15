@@ -95,6 +95,10 @@ RUN mkdir -p /codecs && cd /codecs && \
 
 ARG IMAGE_HASH
 LABEL tf.hash=${IMAGE_HASH} tf.engine=zig-dsv41 tf.repo=${TF_REPO} tf.ref=${TF_REF}
+# Diagnostic listeners are opt-in per process; start.sh enables only the follower's worker HTTP port.
+# Credentials are runtime read-only file mounts, never build arguments, image layers or ENV values.
 ENV PATH=/opt/tensorfold/bin:${PATH} \
-    LD_LIBRARY_PATH=/opt/tensorfold/lib:${LD_LIBRARY_PATH}
+    LD_LIBRARY_PATH=/opt/tensorfold/lib:${LD_LIBRARY_PATH} \
+    TF_METRICS_HOST=127.0.0.1 \
+    TF_METRICS_PORT=0
 WORKDIR /workspace
