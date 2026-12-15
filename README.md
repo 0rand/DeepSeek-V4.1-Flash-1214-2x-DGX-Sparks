@@ -27,9 +27,10 @@ session/KV/spill, request/work/latency/speculation and resource metrics; `/metri
 `tensorfold-dsv41:dsv41-mul1-tp2-5f8d35027422` was built and started live on both ranks (plus vision sidecar):
 API smoke, vision encode+telemetry, KV pool/limits, live scrape parsing/auth checks and decode/multi/prefill/needle
 benchmarks passed; sequential prompts match the preserved baseline image. The pair is running with
-`TF_DSV41_SESSION_SLOTS=1`; both ranks report `sessions`/`spill` active and `/sessions` is mounted on NVMe. One
-spill file was written and recovered at startup, confirming the SSD write/recovery path; config now stages
-`TF_DSV41_SESSION_RAM_MIB=25` for the next restart. Open blockers: concurrent outputs differ run-to-run on both
+`TF_DSV41_SESSION_SLOTS=1` and `TF_DSV41_SESSION_RAM_MIB=25`; both ranks report `sessions`/`spill` active and
+`/sessions` is mounted on NVMe. The restarted pair recovered 31 spill files per rank and resumed 392,096 prompt
+tokens from NVMe (`spill_loaded_bytes_total=751,104,000`), confirming the SSD spill/restore path. Open blockers:
+concurrent outputs differ run-to-run on both
 baseline and candidate (pre-existing GPU/batching nondeterminism); head `/metrics` is unauthenticated on
 `0.0.0.0:8100` while `API_KEY=0`; earlyoom was disabled after killing the stack at its old threshold; and rank-1
 `CUBLAS_STATUS_INTERNAL_ERROR (14)` caused a fail-fast restart. See

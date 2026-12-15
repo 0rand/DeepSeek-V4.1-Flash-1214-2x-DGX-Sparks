@@ -11,8 +11,10 @@ honestly; concurrent token outputs vary run-to-run on both candidate and baselin
 shares unauthenticated `0.0.0.0:8100` while `API_KEY=0`; optional allocation/admission failure counters lack native
 producers. See [`tools/PORT-VALIDATION.md`](tools/PORT-VALIDATION.md) for the remaining gates and rollback, and
 [`REPORT.md`](REPORT.md) for the full implementation/rollout log. The pair has been restarted with
-`TF_DSV41_SESSION_SLOTS=1`; both ranks report `sessions`/`spill` active and `/sessions` is mounted on NVMe, but the
-live session KV cache is still RAM-resident and no spill writes/restores have occurred yet (see `REPORT.md` section 10).
+`TF_DSV41_SESSION_SLOTS=1` and `TF_DSV41_SESSION_RAM_MIB=25`; both ranks report `sessions`/`spill` active and
+`/sessions` is mounted on NVMe. The restarted pair recovered 31 spill files per rank and resumed 392,096 prompt
+tokens from NVMe (`spill_loaded_bytes_total=751,104,000`), confirming the SSD spill/restore path (see `REPORT.md`
+section 14).
 
 ## 1. Recommendation and baseline
 

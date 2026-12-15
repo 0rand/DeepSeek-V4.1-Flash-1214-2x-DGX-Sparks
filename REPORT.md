@@ -22,12 +22,12 @@ arithmetic were not modified.
 - Receipts, raw scrapes, logs and helper scripts:
   `/home/xraan/.local/state/dsv41-tensorfold/qualification-20261215-candidate/`.
 - SSD session/spill config is **active on both ranks** after restart: `TF_DSV41_SESSION_SLOTS=1`,
-  `TF_DSV41_SESSIONS=1`, `TF_DSV41_SESSION_DISK=/sessions`, 64 GiB budget, 1024-token minimum. Both ranks report
-  `sessions`/`spill` features `active`; `/sessions` is a writable NVMe mount with rank directories present.
-  The live process still runs with `TF_DSV41_SESSION_RAM_MIB=256`; config is staged to lower it to `25` on the next
-  restart. At the latest inspection the live store had 17 RAM entries (213.5 MiB bounded, 546.7 MiB KV) plus one
-  recovered spill file (`77,889,536` bytes) written by the previous process; current-process `spill_written_total=0`,
-  `spill_recovery_total{outcome="recovered"}=1`, `spill_entries=1` (see sections 10–12).
+  `TF_DSV41_SESSIONS=1`, `TF_DSV41_SESSION_RAM_MIB=25`, `TF_DSV41_SESSION_DISK=/sessions`, 64 GiB budget,
+  1024-token minimum. Both ranks report `sessions`/`spill` features `active`; `/sessions` is a writable NVMe mount
+  with 31 recovered spill files per rank (`16,475,553,792` bytes stored, `16,338,161,064` charged). Live store:
+  1 RAM entry (`12,559,536` bytes bounded), 1 NVMe resume (`392,096` tokens, `751,104,000` bytes read), 0 RAM
+  resumes, 0 spill failures; current-process `spill_written_total=0` because the 31 files were recovered at start
+  (see sections 10–14).
 
 ## 2. Native implementation (patches 0075–0079)
 
@@ -290,18 +290,16 @@ Current-process `spill_written_total=0` because the recovered file was written b
     (70) in 1000 ms so every rank restarts`; head exited with code `70`.
   - No earlyoom kill line, no memguard kill line, no kernel OOM-kill line, no Docker `kill` event, and no
     `OOMKilled=true`; this was a cuBLASLt internal error on rank 1 causing fail-fast, not an OOM killer.
-- The stack was restarted at `15:21:43`/`15:21:44 UTC` and was healthy (`Up 16 minutes`, `/health ok`) at the latest
-  check. Current live process still runs with `TF_DSV41_SESSION_RAM_MIB=256`.
-- Per instruction, the SSD spill bound was lowered to 25 MiB: `scripts/config.sh` now defaults
-  `SESSION_RAM_MIB="${SESSION_RAM_MIB:-25}"` (was `256`). `prepared_state` already includes
+- The stack was restarted at `15:21:43`/`15:21:44 UTC` with `TF_DSV41_SESSION_RAM_MIB=256`, then restarted again
+  after the 25 MiB bound was staged. The current containers (up ~7 minutes at verification) have
+  `TF_DSV41_SESSION_RAM_MIB=25` on both ranks.
+- Per instruction, the SSD spill bound was lowered to 25 MiB: `scripts/config.sh` defaults
+  `SESSION_RAM_MIB="${SESSION_RAM_MIB:-25}"` (was `256`). `prepared_state` includes
   `sessions=$SESSIONS:$SESSION_SLOTS:$SESSION_DISK_GIB:$SESSION_RAM_MIB`; the prepared marker was refreshed and
   `DRY_RUN=1 ./start.sh` shows `TF_DSV41_SESSION_RAM_MIB=25` for both ranks and `Ready:` with no prepare step.
-- The running pair has **not** been restarted for this change; the live container still has
-  `TF_DSV41_SESSION_RAM_MIB=256`. A restart (`./start.sh restart`) is required to apply the 25 MiB bound. With the
-  bound at 25 MiB, at most two 12,559,536-byte session entries fit in RAM before the oldest is parked to SSD.
-- Current live session state at inspection: 17 RAM entries, `213,512,112` bytes bounded, `546,680,320` bytes KV,
-  16 RAM resumes, plus one recovered spill file (`77,889,536` bytes per rank) from the previous process; current
-  process has `spill_written_total=0`, `spill_entries=1`, `spill_recovery_total{outcome="recovered"}=1`.
+- With the bound at 25 MiB, at most two 12,559,536-byte session entries fit in RAM before the oldest is parked to
+  SSD. The restarted pair verified this: 31 spill files recovered per rank, 1 NVMe resume, 1 RAM entry, no spill
+  failures (see section 14).
 
 ## 13. Upstream MiaAI merge/rebase and cuBLAS investigation (2026-12-15)
 
@@ -340,3 +338,35 @@ Current-process `spill_written_total=0` because the recovered file was written b
     verification), `d08b2d379` (bulk RoCE/MoE bounds), and `785edd3d3` (paired prompt rows); none is a cuBLAS fix.
   - Conclusion: no upstream fix for our rank-1 `CUBLAS_STATUS_INTERNAL_ERROR (14)` was found in current MiaAI main
     or TensorFold upstream. A new 1214 issue with our saved rank-1 log/error would be needed upstream.
+
+## 14. Restart verification with 25 MiB spill bound (2026-12-15)
+
+After the user restarted the pair, both ranks report `TF_DSV41_SESSION_SLOTS=1`, `TF_DSV41_SESSION_RAM_MIB=25`,
+`TF_DSV41_SESSION_DISK=/sessions`, `TF_DSV41_SESSION_DISK_GIB=64`, `TF_DSV41_SESSION_DISK_MIN=1024`; containers
+`dsv41-1214-mia-tf` and `dsv41-vision` were up ~7 minutes and `/health` returned `ok deepseek-v41-flash`.
+
+| Signal | Head (rank 0) | Worker (rank 1) |
+|---|---:|---:|
+| `telemetry_feature_info{feature="sessions"}` / `spill` | `active` / `active` | `active` / `active` |
+| `session_ram_entries` | `1` | `1` |
+| `session_bounded_bytes` | `12,559,536` | `12,559,536` |
+| `session_kv_bytes` | `846,369,280` | `846,369,280` |
+| `session_resumes_total{tier="ram"}` / `{tier="nvme"}` | `0` / `1` | `0` / `1` |
+| `session_evictions_total` | `0` | `0` |
+| `spill_entries` | `31` | `31` |
+| `spill_charged_bytes` / `spill_stored_bytes` | `16,338,161,064` / `16,475,553,792` | `16,338,161,064` / `16,475,553,792` |
+| `spill_loaded_total` / `loaded_tokens_total` / `loaded_bytes_total` | `1` / `392,096` / `751,104,000` | `1` / `392,096` / `751,104,000` |
+| `spill_written_total` | `0` | `0` |
+| `spill_recovery_total{outcome="recovered"}` | `31` | `31` |
+| `spill_*_failed_total` | all `0` | all `0` |
+| `spill_disk_free_bytes` | `1,304,462,032,896` | `1,286,489,542,656` |
+
+Evidence:
+- `/sessions` contains 31 `.tfs` files per rank, ~`16G` total on each node; head logs say
+  `sessions: reconciled 31 saved conversations from NVMe` and
+  `sessions: slot 0 resumed 392096 of 472601 prompt tokens from NVMe`.
+- `spill_written_total=0` in the current process because the 31 files were written by the previous process and
+  recovered at startup; `spill_loaded_total=1` and `spill_loaded_bytes_total=751,104,000` prove a live NVMe restore.
+- Current `MemAvailable`: head ~`1.87 GiB`, worker ~`2.83 GiB`; earlyoom is `inactive`/`disabled` on both nodes.
+- Conclusion: the 25 MiB RAM bound is active, sessions spill/recover through the NVMe tier, and the restarted stack
+  is healthy.

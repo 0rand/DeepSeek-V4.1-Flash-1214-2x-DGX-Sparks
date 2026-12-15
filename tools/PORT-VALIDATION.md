@@ -131,13 +131,12 @@ benchmarks, and sequential baseline parity.
 
 Open gates/blockers:
 
-- **Sessions/spill enabled but not yet exercised.** The pair has been restarted with
-  `TF_DSV41_SESSION_SLOTS=1`; both ranks report `sessions`/`spill` active and `/sessions` is mounted on NVMe.
-  Live session entries are this assistant session's KV cache and remain RAM-resident (14 entries, 175.8 MiB
-  bounded, 193.8 MiB KV, 13 RAM resumes); all spill counters are zero and `/sessions` rank directories are empty.
-  NVMe spill/restore qualification (`spill_check`, KV resume/idle) still requires exceeding the 256 MiB RAM
-  session budget or lowering `TF_DSV41_SESSION_RAM_MIB` on a restart; doing so evicts oldest snapshots of this
-  session to SSD. Multi-slot session mode remains hardware-unvalidated.
+- **Sessions/spill active and verified on NVMe.** The pair runs with `TF_DSV41_SESSION_SLOTS=1` and
+  `TF_DSV41_SESSION_RAM_MIB=25`; both ranks report `sessions`/`spill` active, `/sessions` holds 31 recovered
+  `.tfs` files per rank (~16 GiB), and the restarted pair resumed 392,096 prompt tokens from NVMe
+  (`spill_loaded_bytes_total=751,104,000`, `spill_loaded_total=1`, zero spill failures). Live store has 1 RAM
+  entry (12.56 MiB bounded). Full `spill_check`/KV resume-idle qualification can be rerun against this state;
+  multi-slot session mode remains hardware-unvalidated.
 - **Concurrent exactness nondeterminism is pre-existing.** Concurrent requests
   differ from solo outputs and vary run-to-run on both candidate and baseline;
   sequential prompts match baseline exactly. Treat as a baseline issue, not a
