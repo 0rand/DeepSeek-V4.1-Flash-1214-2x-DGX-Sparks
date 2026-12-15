@@ -370,3 +370,37 @@ Evidence:
 - Current `MemAvailable`: head ~`1.87 GiB`, worker ~`2.83 GiB`; earlyoom is `inactive`/`disabled` on both nodes.
 - Conclusion: the 25 MiB RAM bound is active, sessions spill/recover through the NVMe tier, and the restarted stack
   is healthy.
+
+## 15. EngineMetrics live-rate, SSD and card-dashboard repair
+
+Consumer work is in `~/Development/src/EngineMetrics`; full implementation and
+verification details are in its `docs/ENGINE-METRICS-PORTING.md`, section 7.
+
+- Removed the nine-page raw-text TensorFold view. One dashboard now uses the
+  existing cards, two-column rows, pool/SSD fill bars and 120-second sparklines.
+  Small terminals scroll the same cards rather than switching pages.
+- PP/TG read server `/health.live` rates during requests. Completed-request
+  counters remain a separate rate window and cannot masquerade as live rates;
+  zero, missing, stale and process-reset cases retain their distinct meanings.
+  Canonical nested `/v1/load.prefill_progress` supplies progress and guarded ETA.
+- Main cache/SSD cards expose session RAM/bounded/KV bytes, RAM/NVMe resumes,
+  charged versus stored SSD bytes, budgets/files, restore/write activity,
+  histogram latencies, failures/recovery/free space and I/O sparklines.
+  Optional worker/vision targets remain independently authenticated; worker
+  physical metrics select rank 1 without duplicating head logical work.
+- Latency/speculation, request/work/errors, graph/Engram/TP, resource/startup and
+  capability summaries remain in cards. Missing metrics are not fabricated.
+- Consumer regression suite: **20 tests PASS**. Actual curses CLI scenarios at
+  **120×50** and **80×24** passed against controlled local HTTP telemetry:
+  decode 80 tok/s with completed counters unchanged, prefill 1,800 tok/s,
+  idle-zero precedence over a completion jump, visible RAM/SSD and authenticated
+  worker/vision summaries, scrolling, reset/clear and clean quit. These scenario
+  values are synthetic/replayed, not a new live GPU qualification.
+- Captured native telemetry was rendered separately; bounds/reachability smoke
+  covered **120×50**, **80×24**, **160×60**, **40×10** and **20×5**.
+- At this dashboard-update inspection the local head API on port 8100 was
+  unreachable and Docker listed no running head container, only the vision
+  sidecar and unrelated services. Section 14's healthy/SSD evidence describes
+  the earlier inspection. No stack restart, native build or serving-config
+  change was performed for this consumer update.
+
