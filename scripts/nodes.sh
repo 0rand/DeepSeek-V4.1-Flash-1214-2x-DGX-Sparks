@@ -20,11 +20,13 @@ check_workers() {
 
 # DRY_RUN=1 goes on without workers it cannot reach (a fictitious WORKER): its values print as <WORKER:...>.
 declare -A WORKER_DOWN=()
-# worker <i> <command...>: run a command on worker i (rank i). Key-based ssh only, no prompts.
+# worker <i> <command...>: run a command on worker i (rank i). Key-based ssh only, no prompts. The command runs under
+# bash -c, not the worker's login shell: zsh (common on Sparks) aborts on unmatched globs and reads declare -f output
+# differently.
 worker() {
   local i=$1; shift
   [[ -z "${WORKER_DOWN[$i]:-}" ]] || return 255
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "$@"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "bash -c $(printf '%q' "$*")"
 }
 
 # save_log <dir> <rank> <container> <keep>: the container's log (stdout and stderr, with timestamps) gzipped into
