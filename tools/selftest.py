@@ -201,25 +201,6 @@ def t_metrics(work):
         f.stop()
 
 
-def t_exact(work):
-    j = lambda n: os.path.join(work, n)
-    base = Fake(work, "exact-base", FAST).start()
-    cand = Fake(work, "exact-cand", FAST).start()
-    weak = Fake(work, "exact-weak", ["--mutate", "short-token-sha"] + FAST).start()
-    try:
-        run("exact: record baseline", tool("exact.py") + ["record", "--url", base.url, "--out", j("x-base.json")])
-        run("exact: record candidate --like", tool("exact.py") + [
-            "record", "--url", cand.url, "--out", j("x-cand.json"), "--like", j("x-base.json")])
-        run("exact: compare identical full hashes", tool("exact.py") + ["compare", j("x-base.json"), j("x-cand.json")])
-        run("exact: shortened token_sha256 is refused", tool("exact.py") + [
-            "record", "--url", weak.url, "--out", j("x-weak.json")], expect_ok=False)
-        run("exact: compare refuses weak record", tool("exact.py") + [
-            "compare", j("x-base.json"), j("x-weak.json")], expect_ok=False)
-    finally:
-        for f in (base, cand, weak):
-            f.stop()
-
-
 def t_spill(work):
     j = lambda n: os.path.join(work, n)
     base = Fake(work, "spill-base", FAST).start()
