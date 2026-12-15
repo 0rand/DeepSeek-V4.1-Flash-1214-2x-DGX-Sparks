@@ -20,6 +20,10 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from served_model import default_model  # noqa: E402
+
 PY = sys.executable or "python3"
 FAST = ["--prefill-us-per-token", "5", "--decode-ms-per-token", "0.15"]
 results = []
@@ -95,6 +99,46 @@ def t_compile(work):
     for f in sorted(os.listdir(HERE)):
         if f.endswith(".py"):
             run(f"py_compile {f}", [PY, "-m", "py_compile", os.path.join(HERE, f)])
+
+
+def t_exact(work):
+    base = Fake(work, "exact-base", *FAST)
+    cand = Fake(work, "exact-cand", *FAST)
+    bad = Fake(work, "exact-conc-wrong", "--mutate", "conc-wrong", *FAST)
+    weak = Fake(work, "exact-weak", "--mutate", "no-token-sha", *FAST)
+    j = lambda n: os.path.join(work, n)  # noqa: E731
+    try:
+        old = j("exact_old.py")
+        g = subprocess.run(["git", "-C", ROOT, "show", "e65785c:tools/exact.py"], capture_output=True, text=True)
+        if g.returncode == 0:
+            open(old, "w").write(g.stdout)
+            run(work, "exact: old 4-stream tool records", [PY, "-I", old, "record", "--url", base.url, "--out", j("x-old.json")],
+                env={"MODEL": default_model()})
+            run(work, "exact: 8-stream record --like a 4-stream record", tool("exact.py") + [
+                "record", "--url", cand.url, "--out", j("x-new-like-old.json"), "--like", j("x-old.json")])
+            run(work, "exact: compare 4-stream vs 8-stream record", tool("exact.py") + [
+                "compare", j("x-old.json"), j("x-new-like-old.json")])
+        else:
+            print("SKIP  exact: no git history for the old exact.py")
+        run(work, "exact: record baseline (8 streams)", tool("exact.py") + ["record", "--url", base.url, "--out", j("x-base.json")])
+        run(work, "exact: record candidate --like", tool("exact.py") + [
+            "record", "--url", cand.url, "--out", j("x-cand.json"), "--like", j("x-base.json")])
+        run(work, "exact: compare identical", tool("exact.py") + ["compare", j("x-base.json"), j("x-cand.json")])
+        run(work, "exact: 4-stream record still works", tool("exact.py") + [
+            "record", "--url", cand.url, "--out", j("x-cand4.json"), "--like", j("x-base.json"), "--streams", "4"])
+        run(work, "exact: compare 8-stream baseline vs 4-stream candidate (extra cases are notes)", tool("exact.py") + [
+            "compare", j("x-base.json"), j("x-cand4.json")])
+        run(work, "exact: fault conc-wrong caught by record (solo != conc_5..8)", tool("exact.py") + [
+            "record", "--url", bad.url, "--out", j("x-bad.json"), "--like", j("x-base.json")], expect_ok=False)
+        run(work, "exact: fault conc-wrong caught by compare", tool("exact.py") + [
+            "compare", j("x-base.json"), j("x-bad.json")], expect_ok=False)
+        run(work, "exact: weak record (no token_sha) refused by compare", tool("exact.py") + [
+            "record", "--url", weak.url, "--out", j("x-weak.json"), "--like", j("x-base.json")])
+        run(work, "exact: compare refuses weak", tool("exact.py") + ["compare", j("x-base.json"), j("x-weak.json")],
+            expect_ok=False)
+    finally:
+        for f in (base, cand, bad, weak):
+            f.stop()
 
 
 def t_kinds(_work):

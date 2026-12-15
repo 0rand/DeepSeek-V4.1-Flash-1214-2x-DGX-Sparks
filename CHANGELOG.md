@@ -1,7 +1,29 @@
 # Changelog
 
-## Unreleased
+## 2026-12-15 (v1214)
 
+- Add `DERISKED=0|1` flag (default `0`) in `scripts/config.sh`, `scripts/prepare.sh`, `scripts/local.sh.example`, and `README.md`: setting `DERISKED=1` selects [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`MODEL_DIR=~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`, `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`), isolates per-model caches (`prepared`, `assets`, `sessions`, `cache`), guards against accidentally reusing the stock `MODEL_DIR`, and reuses the packed 1214 Engram shards.
+- Lower default shared FP8 MLA KV pool (`POOL_TOKENS`) from `2,097,152` (2.0M, `3.50 GiB/rank`) to `1,572,864` (1.5M, `2.62 GiB/rank`) in `scripts/config.sh`, `scripts/local.sh.example`, and `README.md`, freeing `~0.88 GiB/rank` of head/worker RAM headroom under multi-stream + vision workloads while retaining native 1M per-stream context (`CONTEXT=1048576`).
+- `zig/patches-upstream/0075` (fixes #163 — `Error: SharedFeedbackLost` under concurrent decoding):
+  - `dsv41` attaches its own DSpark row policy (`e.trim = x.policy.rows()`), which causes `windows.allocate()` to return early via `trimmed()` and skip `shared_reprobe.keep()`. Previously, `shared_reprobe.apply()` still ran on concurrent rounds, stranding `t.rows != null` (`inflight = true`) forever until `t.idle > cap + cap * peers` (385 rounds at `C=2`) aborted all streams in the round with `SharedFeedbackLost`.
+  - Adding `if (e.trim != null) return;` in `shared_reprobe.apply()` (matching `shared_price.zig` and `lone_copy.zig`) eliminates the bug cleanly.
+- `zig/patches-upstream/0076` (fixes #169 — prompt cache skipped for requests with images):
+  - Patch `0074` disabled session lookup and snapshot whenever `imgs.len > 0`, forcing full re-prefill from token 0 on every turn after an image entered a conversation.
+  - Now resumes and saves the pure-text prefix strictly before the first image (`text_end`), preserving exact prefix reuse without ever caching image pseudo-IDs.
+- Script, config, and tooling fixes (#160, #161, #162, #164, #166, #167, #172):
+  - Auto-disable `DRAFT_CHAIN` / `DRAFT_CHAIN_CUDA` when `PARALLEL=1` so single-slot launches don't fail AOT with `ChainWithoutSlotDrafts` (#162); forward optional `GRAPH_FLOOR_GIB` / `GRAPHS_MAX` in `scripts/config.sh` (#158).
+  - Add configurable `VISION_WAIT` (default `300s`), allow `max` in `REASONING_EFFORT`, and replace remaining hardcoded `DeepSeek-V4.1-Flash-1017` strings with `SERVED_NAME` / `DeepSeek-V4.1-Flash-1214` (#166).
+  - Support `API_KEY` / `API_KEY_FILE` in `tools/validate.py` via `client.open_url` (#160).
+  - Print exact `hf download` instructions when `MODEL_DIR` is missing in `scripts/prepare.sh` and add EXL3 download + troubleshooting docs to `README.md` (#161, #167).
+  - Add boot-safe `systemd/supervise.sh` wrapper for `systemd/dsv41-tensorfold.service` (#172).
+- Enable multi-slot prefix KV caching (`SESSION_SLOTS=1` → `TF_DSV41_SESSION_SLOTS=1` in `scripts/config.sh`, #162, #164):
+  - Previously, `scripts/config.sh` set `TF_DSV41_SESSIONS=1` and mounted `/sessions`, but with the default `PARALLEL=4`,
+    TensorFold automatically disabled sessions (`sessions: off with 4 live slots`) unless `TF_DSV41_SESSION_SLOTS=1` was also
+    passed — causing every multi-turn request to re-prefill from scratch (`cached=0`).
+  - Forwarding `SESSION_SLOTS` (default `1`) activates prefix caching across all live slots (~0.1 GiB boot delta).
+    Verified on 2× DGX Spark (`PARALLEL=4`, `DRAFTS=1`, `VISION=1`): `tools/prompt_reuse.py 40000 --require-counter` PASS
+    (`0%` → `99%` cached, `11.6 s` → `0.6–0.7 s`), ~94K-token multi-turn `33.54 s` → `0.48 s` (`100%` cached), interleaved
+    7-image vision + 4-slot concurrent text/vision clean, `toolcheck.py` PASS, `needle.py` (194,871 tok) PASS.
 - Vision sidecar memory & cluster balance (`tools/vision/vision_encoder.py`, `scripts/config.sh`, `start.sh`, `stop.sh`):
   - Release PyTorch CUDA activation cache in `vision_encoder.py`: `handle()` now deletes per-image intermediate tensors (`patches`, `types`, `span`) and runs `gc.collect()` + `torch.cuda.empty_cache()` in a `finally:` block after every request while keeping ViT/aligner weights preloaded and warm, preventing permanent ~1.4 GiB unified-memory growth after multi-image batches.
   - Added optional `VISION_ON_WORKER=1` (default `0`): runs `dsv41-vision` on the worker Spark over CX7 (auto-binding to `LINK_WORKER_ADDR[1]` / `FABRIC_PEER`, or explicit `VISION_ADDR`) to balance head vs worker memory when the head carries extra host services. `stop.sh` now stops and removes `dsv41-vision` on both head and workers so no orphan container is left behind.
@@ -52,6 +74,9 @@
   reasoning, and tool parameter keys/values while keeping all user/system/tool control-token spellings masked as ordinary BPE text.
   Verified exact token-count parity (`85 / 85 / 30 / 29`) against `DeepSeek-V4.1-Flash-1214/encoding/encoding.py` on both
   `/v1/chat/completions` and `/v1/messages/count_tokens`, plus `anthropiccheck.py` passing.
+
+## v1017 (Archive)
+
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with

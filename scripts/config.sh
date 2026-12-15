@@ -32,8 +32,25 @@ MASTER_ADDR="${MASTER_ADDR:-}"
 SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 
 # ---------------------------------------------------------------- weights & Engram
-# Local directory holding the EXL3 (mul1) DeepSeek-V4.1-Flash checkpoint on this Spark (and synced to WORKER_MODEL_DIR).
-MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+# DERISKED=0: Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw (default)
+# DERISKED=1: Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw
+DERISKED="${DERISKED:-0}"
+if [[ "$DERISKED" == 1 ]]; then
+  MODEL_REPO="${MODEL_REPO:-Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw}"
+  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw}"
+  SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214-DERISKED}"
+elif [[ "$DERISKED" == 0 ]]; then
+  MODEL_REPO="${MODEL_REPO:-Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+  SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214}"
+else
+  printf '[config.sh] ERROR: DERISKED must be 0 or 1 (got: %s)\n' "$DERISKED" >&2
+  exit 1
+fi
+if [[ "$DERISKED" == 1 && "$MODEL_DIR" == "$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw" ]]; then
+  printf '[config.sh] ERROR: DERISKED=1 cannot reuse the regular MODEL_DIR (%s); remove MODEL_DIR from scripts/local.sh or set a separate path.\n' "$MODEL_DIR" >&2
+  exit 1
+fi
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
 
@@ -70,11 +87,10 @@ IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
-SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
-POOL_TOKENS="${POOL_TOKENS:-2097152}"
+POOL_TOKENS="${POOL_TOKENS:-1572864}"
 PARALLEL="${PARALLEL:-4}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
@@ -93,7 +109,7 @@ IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
-SESSION_RAM_MIB="${SESSION_RAM_MIB:-25}"
+SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -160,8 +176,12 @@ ROCE_CHUNKED_KB="${ROCE_CHUNKED_KB:-0}"
 SAMPLED_CAL="${SAMPLED_CAL:-1}"
 SAMP_BATCH="${SAMP_BATCH:-1}"
 DRAFT_BATCH_PROJ="${DRAFT_BATCH_PROJ:-1}"
-DRAFT_CHAIN="${DRAFT_CHAIN:-1}"
-DRAFT_CHAIN_CUDA="${DRAFT_CHAIN_CUDA:-1}"
+if [[ -z "${DRAFT_CHAIN+x}" ]]; then
+  if (( PARALLEL <= 1 )); then DRAFT_CHAIN=0; else DRAFT_CHAIN=1; fi
+fi
+if [[ -z "${DRAFT_CHAIN_CUDA+x}" ]]; then
+  if (( PARALLEL <= 1 )); then DRAFT_CHAIN_CUDA=0; else DRAFT_CHAIN_CUDA=1; fi
+fi
 MARGIN_CAL="${MARGIN_CAL:-1}"
 NUCLEUS="${NUCLEUS:-64}"
 DRAFT_OVERLAP="${DRAFT_OVERLAP:-1}"
@@ -187,6 +207,7 @@ VISION_ADDR="${VISION_ADDR:-}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
+VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
@@ -336,6 +357,8 @@ dsv41_engine_env() {
   )
   [[ -z "${TF_DSV41_BOOT_MEASURED:-}" ]] || _out+=("TF_DSV41_BOOT_MEASURED=$TF_DSV41_BOOT_MEASURED")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
+  [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
+  [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
   _out+=(
     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
     "TF_TP_MAILBOX_MAX_KB=1024"
