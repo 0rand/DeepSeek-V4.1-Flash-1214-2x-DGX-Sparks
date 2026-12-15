@@ -736,10 +736,9 @@ index ad900117..9ae6c38f 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
-index 00b97e84..303dd827 100644
 --- a/zig/src/families/deepseek_v41/target.zig
 +++ b/zig/src/families/deepseek_v41/target.zig
-@@ -71,6 +71,8 @@ pub const GpuTarget = struct {
+@@ -71,6 +71,8 @@
      replay_runs: u64 = 0,
      /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
      slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
@@ -748,7 +747,7 @@ index 00b97e84..303dd827 100644
  
      /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
      pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
-@@ -79,7 +81,17 @@ pub const GpuTarget = struct {
+@@ -79,7 +81,17 @@
          return .{ .ptr = t, .vtable = &vtable };
      }
  
@@ -767,16 +766,16 @@ index 00b97e84..303dd827 100644
  
      fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
          const t = self_(p);
-@@ -195,6 +207,8 @@ pub const GpuTarget = struct {
-             break :blk vid_ids_owned.?;
-         } else ids;
-         const at: usize = if (t.sessions != null and imgs.len == 0) blk: {
+@@ -200,6 +212,8 @@
+             break :blk m;
+         } else eff_ids.len;
+         const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
 +            t.setRestoring(slot, true);
 +            defer t.setRestoring(slot, false);
-             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, eff_ids, max_new orelse 0);
-             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
-             break :blk @intCast(r.at);
-@@ -283,6 +297,8 @@ pub const GpuTarget = struct {
+             const probe = eff_ids[0..text_end];
+             const extra: u64 = @intCast(eff_ids.len - text_end);
+             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+@@ -293,6 +307,8 @@
          errdefer if (t.sessions != null) t.abandon(slot);
          pf.state(t.f).taps_rows = 0;
          const ss = t.sessions orelse return .{};
