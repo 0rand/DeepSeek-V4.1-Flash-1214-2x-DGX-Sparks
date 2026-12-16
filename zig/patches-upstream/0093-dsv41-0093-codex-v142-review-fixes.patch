@@ -1,18 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 19:41:03 +0200
+Date: Wed, 16 Dec 2026 19:45:58 +0200
 Subject: [PATCH] dsv41: 0093 Codex v1.4.2 review hardening (NVMe vid restore,
  protocol v6, batched vision guard, session identity, sidecar hash, sched
- defaults)
+ defaults & golden test)
 
 ---
  zig/src/families/deepseek_v41/forward_follow.zig   |  2 +-
  zig/src/families/deepseek_v41/kv/sched.zig         |  4 ++--
+ zig/src/families/deepseek_v41/kv/sched_test.zig    |  1 +
  zig/src/families/deepseek_v41/session_codec.zig    | 10 ++++++++--
  zig/src/families/deepseek_v41/session_protocol.zig |  4 ++--
  zig/src/families/deepseek_v41/sessions_gpu.zig     |  2 +-
  zig/src/families/deepseek_v41/target.zig           |  6 ++++--
- 6 files changed, 18 insertions(+), 10 deletions(-)
+ zig/src/families/deepseek_v41/vision_sidecar.zig   |  3 ++-
+ 8 files changed, 21 insertions(+), 11 deletions(-)
 
 diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
 index aa9ae9a5..14a5da87 100644
@@ -49,6 +51,18 @@ index b1460311..03f6da1c 100644
              if (left > p.s.short and !allow) continue;
              const end = pieceEnd(x.done, x.target(), budget, grid);
              const save = x.save_at != null and end == x.save_at.?;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_test.zig b/zig/src/families/deepseek_v41/kv/sched_test.zig
+index 9266bb59..58ff84b2 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_test.zig
+@@ -224,6 +224,7 @@ test "the round planner decides as the reference batcher: admissions, waits, pie
+     const S = g.settings;
+     var p = sched.Planner.init(gpa, .{
+         .rows = S.rows,
++        .decode_rows = 0,
+         .short = S.short,
+         .share = S.share,
+         .long_prompt = S.long_prompt,
 diff --git a/zig/src/families/deepseek_v41/session_codec.zig b/zig/src/families/deepseek_v41/session_codec.zig
 index 181f74e5..222013a5 100644
 --- a/zig/src/families/deepseek_v41/session_codec.zig
@@ -149,6 +163,20 @@ index 8eed0bd1..8ab00fd4 100644
              segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
              n += 1;
          }
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index fe67c87f..4151d039 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -208,7 +208,8 @@ pub const Sidecar = struct {
+         if (rows_i <= 0 or rows_i > max_tokens) return error.VisionProtocol;
+         const rows: u32 = @intCast(rows_i);
+         const hash_v = info.get("hash") orelse return error.VisionProtocol;
+-        const hash: u64 = if (hash_v == .int) (std.fmt.parseInt(u64, hash_v.int, 10) catch 0) else 0;
++        if (hash_v != .int) return error.VisionProtocol;
++        const hash: u64 = std.fmt.parseInt(u64, hash_v.int, 10) catch return error.VisionProtocol;
+ 
+         const expected_bytes: usize = @as(usize, rows) * self.dim * 2;
+         if (res.blob.len != expected_bytes) return error.VisionProtocol;
 -- 
 2.43.0
 
