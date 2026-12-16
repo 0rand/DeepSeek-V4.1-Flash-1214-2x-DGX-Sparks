@@ -70,6 +70,23 @@ exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 
 if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; then
+# Resolve VISION_ADDR/VISION_BIND before the first prepared_state call: prepared_state()
+# embeds $VISION_ADDR in the fingerprint, so checking it while the address is still empty
+# compares a different string than the one the marker is written with. The marker then never
+# matches, need_prepare is always 1, and the full Triton AOT census re-runs on every boot.
+if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
+  if [[ -n "$VISION_ADDR" ]]; then
+    VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
+  else
+    VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
+    [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
+    VISION_ADDR="$VISION_BIND:$VISION_PORT"
+  fi
+else
+  VISION_BIND="${VISION_HOST:-127.0.0.1}"
+  VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
+fi
+
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "requested configuration differs from running server; run ./start.sh restart"
@@ -153,18 +170,6 @@ foreground() {
   exit "$code"
 }
 
-if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
-  if [[ -n "$VISION_ADDR" ]]; then
-    VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
-  else
-    VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
-    [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
-    VISION_ADDR="$VISION_BIND:$VISION_PORT"
-  fi
-else
-  VISION_BIND="${VISION_HOST:-127.0.0.1}"
-  VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
-fi
 
 dsv41_engine_env ENGINE_ENV
 MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
