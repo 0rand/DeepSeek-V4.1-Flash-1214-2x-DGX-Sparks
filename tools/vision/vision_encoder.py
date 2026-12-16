@@ -58,13 +58,16 @@ p.add_argument("--metrics-port", type=int, default=18951)
 p.add_argument("--metrics-key-file")
 a = p.parse_args()
 
-_inf_dir = os.path.join(a.model, "inference")
-if not os.path.isdir(_inf_dir):
-    _inf_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
-sys.path.insert(0, _inf_dir)
-import image_processor as ip  # noqa: E402  (the checkpoint's own code)
+_repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
+_model_inf = os.path.join(a.model, "inference")
+# Prefer the recipe's image_processor (carries EXIF orientation handling) while allowing checkpoint-local vision.py.
+sys.path.insert(0, _repo_inf)
+import image_processor as ip  # noqa: E402
+if os.path.isdir(_model_inf) and os.path.abspath(_model_inf) != os.path.abspath(_repo_inf):
+    sys.path.insert(0, _model_inf)
 import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
+print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
 
 # The reference calls scaled_dot_product_attention on 3D strided views ([heads, n, d] after a
 # transpose), which only the MATH backend takes (42 ms per layer at 3.8k patches on GB10). The same
@@ -87,7 +90,11 @@ class _FShim:
 if os.environ.get("VISION_SDPA_REF", "0") != "1":
     _vision.F = _FShim()
 
-cfg = json.load(open(os.path.join(_inf_dir, "config.json")))
+_cfg_path = os.path.join(_model_inf, "config.json")
+if not os.path.isfile(_cfg_path):
+    _cfg_path = os.path.join(_repo_inf, "config.json")
+with open(_cfg_path) as _cf:
+    cfg = json.load(_cf)
 args = SimpleNamespace(**cfg)
 assert args.vision_n_layers > 0
 
@@ -229,8 +236,9 @@ def decode_videos(req):
     with _video_lock:
         for record in videos:
             count = record.get("max_frames", 32)
-            if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= a.max_images:
-                raise MediaError("max_frames must be an integer between 1 and %d" % a.max_images)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise MediaError("max_frames must be a positive integer")
+            # The default of 32 can exceed --max-images. The shared budget already includes that cap.
             count = min(count, budget // len(videos))
             raw = fetch_video(record)
             with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
@@ -379,6 +387,11 @@ class H(socketserver.BaseRequestHandler):
             _metrics.begin()
             try:
                 req = json.loads(recv_exact(s, n))
+                if req == {"ping": True}:
+                    # Never take the encoder or decoder locks or extend the idle unload timer.
+                    pong = b'{"ok":true}'
+                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                    continue
                 if not isinstance(req, dict):
                     raise MediaError("request must be an object")
                 if "videos" in req:
