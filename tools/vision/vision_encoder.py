@@ -205,8 +205,9 @@ def decode_videos(req):
     with _video_lock:
         for record in videos:
             count = record.get("max_frames", 32)
-            if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= a.max_images:
-                raise MediaError("max_frames must be an integer between 1 and %d" % a.max_images)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise MediaError("max_frames must be a positive integer")
+            # The default of 32 can exceed --max-images. The shared budget already includes that cap.
             count = min(count, budget // len(videos))
             raw = fetch_video(record)
             with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
