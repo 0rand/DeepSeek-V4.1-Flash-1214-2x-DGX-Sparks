@@ -405,6 +405,25 @@ detect_links() {
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
 
 
+class ProgramLimit(ScriptTest):
+    """PROGRAMS_MAX reaches both ranks only when set, including zero."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return [line for line in out.splitlines() if line.startswith("TF_DSV41_PROGRAMS_MAX=")]
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_is_forwarded(self):
+        self.assertEqual(self.forwarded({"PROGRAMS_MAX": "0"}), ["TF_DSV41_PROGRAMS_MAX=0"])
+
+    def test_engine_variable_is_kept_and_the_recipe_variable_wins(self):
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64"}), ["TF_DSV41_PROGRAMS_MAX=64"])
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64", "PROGRAMS_MAX": "32"}), ["TF_DSV41_PROGRAMS_MAX=32"])
+
+
 class PreparedState(ScriptTest):
     BODY = 'image_ident() { echo image-ident; }\nprepared_state'
 
