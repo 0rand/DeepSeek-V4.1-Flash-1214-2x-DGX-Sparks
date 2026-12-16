@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: npushkarev <50876734+npushkarev@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 08:13:55 +0300
-Subject: [PATCH] dsv41: 0077 barrier before boot collectives and check failed
+Subject: [PATCH] dsv41: 0083 barrier before boot collectives and check failed
  transport in Agreement/RoCE launch (#158)
 
 ---

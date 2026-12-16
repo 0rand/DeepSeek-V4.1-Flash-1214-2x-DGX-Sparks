@@ -86,7 +86,11 @@ class _FShim:
 if os.environ.get("VISION_SDPA_REF", "0") != "1":
     _vision.F = _FShim()
 
-cfg = json.load(open(os.path.join(_inf_dir, "config.json")))
+_cfg_path = os.path.join(_model_inf, "config.json")
+if not os.path.isfile(_cfg_path):
+    _cfg_path = os.path.join(_repo_inf, "config.json")
+with open(_cfg_path) as _cf:
+    cfg = json.load(_cf)
 args = SimpleNamespace(**cfg)
 assert args.vision_n_layers > 0
 

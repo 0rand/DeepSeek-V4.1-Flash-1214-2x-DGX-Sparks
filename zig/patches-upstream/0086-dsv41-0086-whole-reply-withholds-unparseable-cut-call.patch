@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: laidick <20418690+laidick@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 06:15:29 +0800
-Subject: [PATCH] dsv41: 0077 chat/completions whole reply withholds a cut call
+Subject: [PATCH] dsv41: 0086 chat/completions whole reply withholds a cut call
  whose arguments do not parse
 
 ---
