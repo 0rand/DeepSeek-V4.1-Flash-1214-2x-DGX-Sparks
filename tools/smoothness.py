@@ -92,9 +92,9 @@ def stream_chat(base_url: str, body: dict, timeout: float = 300.0) -> dict:
             error = f"HTTP {resp.status}: {resp.read(300).decode(errors='replace')}"
             return {"error": error, "elapsed_s": time.perf_counter() - t_start}
 
-        # Read raw chunks/lines immediately without waiting for buffer fill
+        # Read SSE lines via resp.readline() so HTTP/1.1 chunked framing is decoded cleanly
         while True:
-            raw = resp.fp.readline()
+            raw = resp.readline()
             if not raw:
                 break
             line = raw.decode("utf-8", errors="replace").strip()
