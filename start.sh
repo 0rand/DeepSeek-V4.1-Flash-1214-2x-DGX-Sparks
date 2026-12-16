@@ -83,6 +83,24 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
 exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 
+# VISION_ADDR / VISION_BIND must be resolved BEFORE any prepared_state call: prepared_state()
+# embeds $VISION_ADDR in the fingerprint (config.sh), but this script previously resolved it
+# ~90 lines later. The marker was therefore written with a populated VISION_ADDR while every
+# check compared against an empty one, so need_prepare was always 1 and the full Triton AOT
+# census re-ran on every single boot. Resolving it up front makes the fingerprint reproducible.
+if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
+  if [[ -n "$VISION_ADDR" ]]; then
+    VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
+  else
+    VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
+    [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
+    VISION_ADDR="$VISION_BIND:$VISION_PORT"
+  fi
+else
+  VISION_BIND="${VISION_HOST:-127.0.0.1}"
+  VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
+fi
+
 if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; then
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
@@ -180,18 +198,6 @@ foreground() {
   exit "$code"
 }
 
-if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
-  if [[ -n "$VISION_ADDR" ]]; then
-    VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
-  else
-    VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
-    [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
-    VISION_ADDR="$VISION_BIND:$VISION_PORT"
-  fi
-else
-  VISION_BIND="${VISION_HOST:-127.0.0.1}"
-  VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
-fi
 
 dsv41_engine_env ENGINE_ENV
 MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"

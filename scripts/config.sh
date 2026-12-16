@@ -266,6 +266,17 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
   local -n _out=$1
+  # Vision OFF means no sidecar AND no image path in the engine. TF_DSV41_IMAGES accepts
+  # only "native" or "0" (zig/patches-upstream env table: .words = {"0","native"}, and
+  # "1"/"Native"/"nativee" raise error.InvalidEnvironment), so "0" is the off value.
+  # TF_DSV41_BIAS_VL was a hardcoded literal with no override knob at all; it is honoured
+  # here so the image-routing bias gate follows VISION instead of always being compiled in.
+  # Both stay operator-overridable: set IMAGES_MODE/BIAS_VL explicitly to pin them.
+  local eff_images="$IMAGES_MODE" eff_bias_vl="${BIAS_VL:-1}"
+  if [[ "${VISION:-1}" != 1 ]]; then
+    eff_images="${IMAGES_MODE_OFF:-0}"
+    eff_bias_vl="${BIAS_VL:-0}"
+  fi
   _out=(
     "TF_EXPERIMENTAL=deepseek"
     "TF_TP_WORLD=$TP"
@@ -292,8 +303,8 @@ dsv41_engine_env() {
     "TF_DSV41_KV_SPLIT_HISTORY=$KV_SPLIT_HISTORY"
     "TF_DSV41_FORMS_INPLACE=$FORMS_INPLACE"
     "TF_DSV41_FLOAT_LINEAR=1"
-    "TF_DSV41_IMAGES=$IMAGES_MODE"
-    "TF_DSV41_BIAS_VL=1"
+    "TF_DSV41_IMAGES=$eff_images"
+    "TF_DSV41_BIAS_VL=$eff_bias_vl"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=0"
     "TF_DSV41_SESSIONS=$SESSIONS"
