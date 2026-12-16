@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-16 (v1.4.1)
+
+- **Multi-stream CUDA data races (`0079`, #217, fixes #216, #173, #210):** Awaits deferred mHC coefficients before `ced_stash` in `Seg.encoderEnd` (`TensorFold#9460`) and gives `0005` `PlainBlas` per-stream cuBLASLt workspaces instead of sharing one 8 MiB workspace across `b.stream` and `main`, fixing `<｜begin▁of▁sentence｜>` token-0 loops, cache poisoning, and cluster hangs under concurrent load.
+- **Host program cache memory leak (`0080`, #215, fixes #187, #193):** Bounds DeepSeek-V4.1 row and decode host program caches (`Batch.program()` / `Graphed.program()`) so CUDA graph eviction no longer leaks host allocations until `memguard` kills the server after hours of serving.
+- **Vision multi-image routing, video budget, EXIF & sidecar timeouts (`0074` update #188, `0081`–`0082` #175, `0087` #179, #199, fixes #195, #198):**
+  - Wires `Forward.images` / `Forward.image_bias` so multi-image requests use visual MoE bias and skip text Engram (`0081`), fixes `"max_frames"` vs `"frame_budget"` mismatch (`0082`), updates stale `"20 MB"` limit text to `128 MiB` (`#188`), applies `ImageOps.exif_transpose()` before vision grid planning (`#199`), and adds bounded vision sidecar connect/IO deadlines + `/health` vision reporting (`0087`).
+- **RoCE boot barrier & transport resilience (`0083` #200, `0084` #180, fixes #158):** Synchronizes ranks before boot-time RoCE collectives (`TensorFold#8461`) so skewed weight-load times don't trigger false `PoolExhausted`, and bounds full RoCE send-ring waits with `reapWait` deadlines while surfacing transport failures to the model supervisor.
+- **Anthropic Messages thinking & cut tool calls (`0085` #202, `0086` #185, fixes #203):** Ports `0029-anthropic-budget-default.patch` so Anthropic `thinking: {"type": "enabled"}` without `budget_tokens` uses the server default instead of HTTP 400 (plus docs in `README.md`), and withholds incomplete unparseable tool calls cut by `max_tokens` in non-streamed chat replies (`TensorFold#8507`).
+- **Launcher & script fixes (#183, #218):** Runs remote worker SSH commands under `bash -c` so workers with `zsh` as login shell work cleanly (`#183`), and rejects failed checkpoint `sha256sum` reads instead of emitting an empty-stdin fingerprint (`#218`).
+
 ## 2026-12-16 (v1.4)
 
 - **Concurrent streaming smoothness (`zig/patches-upstream/0077`–`0078`, `tools/smoothness.py`):**
