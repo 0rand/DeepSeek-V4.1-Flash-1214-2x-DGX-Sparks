@@ -492,10 +492,13 @@ model_fingerprint() {
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
+  # A later substitution in the array would mask a failed checkpoint read.
+  local fingerprint
+  fingerprint=$(set -o pipefail; model_fingerprint) || return 1
   local f
   f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
-     "model=$MODEL_DIR@$(model_fingerprint)"
+     "model=$MODEL_DIR@$fingerprint"
      "wmodel=$WORKER_MODEL_DIR"
      "engram=$ENGRAM_ID@$(engram_rev)"
      "henrgam=$HEAD_ENGRAM_DIR"
