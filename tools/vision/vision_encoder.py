@@ -344,6 +344,11 @@ class H(socketserver.BaseRequestHandler):
                 return
             try:
                 req = json.loads(recv_exact(s, n))
+                if req == {"ping": True}:
+                    # Never take the encoder or decoder locks or extend the idle unload timer.
+                    pong = b'{"ok":true}'
+                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                    continue
                 if "videos" in req:
                     try:
                         hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
