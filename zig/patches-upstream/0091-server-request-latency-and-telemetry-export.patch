@@ -20,7 +20,7 @@ index 1661d360..6dcf4395 100644
      if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
      const result: Failure!Reply = blk: {
 diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
-index a38dbecc..f4a8a52f 100644
+index 7f1f6caa..082a7f00 100644
 --- a/zig/src/server/chat_generation.zig
 +++ b/zig/src/server/chat_generation.zig
 @@ -12,6 +12,7 @@ const tool_ernie = @import("tool_ernie.zig");
@@ -40,7 +40,7 @@ index a38dbecc..f4a8a52f 100644
      consumed: usize = 0,
      chunk_index: usize = 0,
      lp: ?@import("logprob_parts.zig").Live = null, // the request asked for logprobs: its rows, copied with each round
-@@ -234,11 +237,16 @@ pub const Generation = struct {
+@@ -269,11 +272,16 @@ pub const Generation = struct {
      }
  
      pub fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
@@ -58,7 +58,7 @@ index a38dbecc..f4a8a52f 100644
      }
  
      /// A new prompt progress count to the sink; a client that leaves cancels the reply.
-@@ -257,7 +265,10 @@ pub const Generation = struct {
+@@ -292,7 +300,10 @@ pub const Generation = struct {
      pub fn cancel(g: *Generation) void {
          if (!g.engine_done) g.srv.engine.cancel(g.id);
          g.drain();
@@ -70,7 +70,7 @@ index a38dbecc..f4a8a52f 100644
      }
  
      /// Waits for the engine's own end, so the request it holds may be freed.
-@@ -434,6 +445,8 @@ pub const Generation = struct {
+@@ -514,6 +525,8 @@ pub const Generation = struct {
          try runtime.put(a, "engine", .{ .string = g.srv.info.name });
          try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
          try runtime.put(a, "seconds", .{ .float = @max(0, decode_s) }); // the reply's decode seconds, as tokens_per_second divides them
@@ -516,182 +516,6 @@ index 3f2b9bff..097e7127 100644
 -    }
 -    try std.testing.expectEqualStrings(kept[0].items, kept[1].items);
 -}
-diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
-index ccf02db1..37a8bbf0 100644
---- a/zig/src/server/openai.zig
-+++ b/zig/src/server/openai.zig
-@@ -134,7 +134,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
-     };
-     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
-     if (is_chat) {
--        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
-+        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(srv.io, cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
-         input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
-         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
-         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
-diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index 2f8f2adb..1d32740e 100644
---- a/zig/src/server/root.zig
-+++ b/zig/src/server/root.zig
-@@ -61,6 +61,7 @@ test {
-     _ = @import("http_limits_test.zig");
-     _ = @import("env_defaults_test.zig");
-     _ = @import("done_times_test.zig");
-+    _ = @import("request_metrics_test.zig");
-     _ = @import("unread_test.zig");
-     _ = @import("drain_test.zig");
-     _ = @import("model_switch.zig");
-diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
-index 6f7dddad..af2a61dd 100644
---- a/zig/src/server/status_routes.zig
-+++ b/zig/src/server/status_routes.zig
-@@ -147,6 +147,7 @@ pub fn metrics(srv: *Server, conn: *Conn, a: Allocator) void {
- 
- /// The whole scrape body, built under the switch's lock; false: out of memory (the caller returns).
- fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Snapshot, between: bool) bool {
-+    const vision_enabled = if (between) false else if (srv.idle_manager) |m| m.readInfo(srv).vision != null else srv.info.vision != null;
-     if (between) {
-         // a switch holds no resident engine: the stand-in's zeros are no count, and the closed engine is never read
-         srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, .{ .healthy = false }, true)) catch return false;
-@@ -176,6 +177,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
-     }
-     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
-     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
-+    api.media_telemetry.render(&out.writer, srv.io, vision_enabled) catch return false;
-     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
-     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
-     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
-diff --git a/zig/src/server/video_sidecar.zig b/zig/src/server/video_sidecar.zig
-index cf230139..57261e01 100644
---- a/zig/src/server/video_sidecar.zig
-+++ b/zig/src/server/video_sidecar.zig
-@@ -4,6 +4,7 @@
- const std = @import("std");
- const json = @import("json");
- const errors = @import("errors.zig");
-+const media = @import("engine_api").media_telemetry;
- const Value = json.Value;
- const Cx = errors.Cx;
- 
-@@ -85,7 +86,8 @@ fn readExact(fd: std.c.fd_t, buf: []u8) !void {
-     }
- }
- 
--fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8) !Value {
-+fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8, guard: *media.Guard) !Value {
-+    media.markRpc(guard);
-     const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-     if (fd < 0) return error.VisionConnect;
-     defer _ = std.c.close(fd);
-@@ -128,7 +130,7 @@ fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8
- 
- /// If `messages` contains any `video_url` / `video` / `input_video` parts and `TF_DSV41_VISION_ADDR` is set,
- /// decode them through the sidecar and return a rewritten messages array with frame `image_url` parts.
--pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Value {
-+pub fn expand(io: std.Io, cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Value {
-     const messages = messages_opt orelse return null;
-     if (messages != .array) return null;
-     var videos: std.ArrayList(Value) = .empty;
-@@ -142,31 +144,71 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
-         }
-     }
-     if (videos.items.len == 0) return null;
--    const raw_addr = @import("sys").environment.rawText("TF_DSV41_VISION_ADDR") orelse return cx.refuse("video input requires TF_DSV41_VISION_ADDR");
--    const hp = parseAddr(raw_addr) orelse return cx.refuse("invalid TF_DSV41_VISION_ADDR");
--    if (n_images >= max_images or videos.items.len > max_images - n_images) {
-+    var guard = media.begin(io, .video);
-+    var frames: u64 = 0;
-+    var outcome: media.Outcome = .internal;
-+    const result = expandChecked(cx, messages, videos.items, n_images, max_images, &guard, &frames, &outcome) catch |err| {
-+        media.end(&guard, classify(err, outcome), 0, frames, 0);
-+        return err;
-+    };
-+    media.end(&guard, .ok, 0, frames, 0);
-+    return result;
-+}
-+
-+fn classify(err: anyerror, fallback: media.Outcome) media.Outcome {
-+    return switch (err) {
-+        error.VisionConnect, error.VisionIo => .transport,
-+        error.VisionProtocol => .protocol,
-+        error.OutOfMemory => .internal,
-+        else => fallback,
-+    };
-+}
-+
-+fn expandChecked(cx: *Cx, messages: Value, videos: []Value, n_images: usize, max_images: u32, guard: *media.Guard, frames_out: *u64, outcome: *media.Outcome) errors.Refused!Value {
-+    const raw_addr = @import("sys").environment.rawText("TF_DSV41_VISION_ADDR") orelse {
-+        outcome.* = .rejected;
-+        return cx.refuse("video input requires TF_DSV41_VISION_ADDR");
-+    };
-+    const hp = parseAddr(raw_addr) orelse {
-+        outcome.* = .internal;
-+        return cx.refuse("invalid TF_DSV41_VISION_ADDR");
-+    };
-+    if (n_images >= max_images or videos.len > max_images - n_images) {
-+        outcome.* = .limits;
-         return cx.refuse(try std.fmt.allocPrint(cx.a, "at most {d} images and video frames combined per request", .{max_images}));
-     }
-     const budget: u32 = max_images - @as(u32, @intCast(n_images));
-     const req_obj = try json.newObject(cx.a);
--    try req_obj.put(cx.a, "videos", .{ .array = videos.items });
-+    try req_obj.put(cx.a, "videos", .{ .array = videos });
-     try req_obj.put(cx.a, "max_frames", .{ .int = try std.fmt.allocPrint(cx.a, "{d}", .{budget}) });
-     const req_bytes = json.stringify(cx.a, .{ .object = req_obj }, .{ .ascii = false }) catch return error.OutOfMemory;
- 
--    const reply = callVideos(cx.a, hp.host, hp.port, req_bytes) catch |e| {
-+    const reply = callVideos(cx.a, hp.host, hp.port, req_bytes, guard) catch |e| {
-+        outcome.* = classify(e, .transport);
-         return cx.fail(.server, "video encoder sidecar error ({s})", .{@errorName(e)});
-     };
--    if (reply != .object) return cx.fail(.server, "video encoder sidecar returned invalid JSON", .{});
-+    if (reply != .object) {
-+        outcome.* = .protocol;
-+        return cx.fail(.server, "video encoder sidecar returned invalid JSON", .{});
-+    }
-     const ok = reply.get("ok") orelse Value{ .bool = false };
-     if (ok != .bool or !ok.bool) {
-+        outcome.* = .rejected;
-         const msg = if (reply.get("error")) |ev| (if (ev == .string) ev.string else "video decode failed") else "video decode failed";
-         return cx.refuse(msg);
-     }
--    const clips = reply.get("videos") orelse return cx.fail(.server, "video encoder missing videos array", .{});
--    if (clips != .array or clips.array.len != videos.items.len) return cx.fail(.server, "video encoder returned wrong clip count", .{});
-+    const clips = reply.get("videos") orelse {
-+        outcome.* = .protocol;
-+        return cx.fail(.server, "video encoder missing videos array", .{});
-+    };
-+    if (clips != .array or clips.array.len != videos.len) {
-+        outcome.* = .protocol;
-+        return cx.fail(.server, "video encoder returned wrong clip count", .{});
-+    }
- 
-     var new_msgs: std.ArrayList(Value) = .empty;
-     var clip_idx: usize = 0;
-+    var frames_total: u64 = 0;
-     for (messages.array) |m| {
-         if (m != .object) {
-             try new_msgs.append(cx.a, m);
-@@ -200,7 +242,11 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
-             const dur_v = clip.get("duration") orelse Value{ .float = 0 };
-             const dur = dur_v.float64() orelse 0;
-             const frames = (clip.get("frames") orelse Value{ .array = &.{} });
--            if (frames != .array) return cx.fail(.server, "video encoder missing frames", .{});
-+            if (frames != .array) {
-+                outcome.* = .protocol;
-+                return cx.fail(.server, "video encoder missing frames", .{});
-+            }
-+            frames_total +|= frames.array.len;
- 
-             const open_txt = try json.newObject(cx.a);
-             try open_txt.put(cx.a, "type", .{ .string = "text" });
-@@ -239,5 +285,6 @@ pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Va
-         }
-         try new_msgs.append(cx.a, .{ .object = new_m });
-     }
-+    frames_out.* = frames_total;
-     return .{ .array = new_msgs.items };
- }
 diff --git a/zig/src/server/request_metrics.zig b/zig/src/server/request_metrics.zig
 new file mode 100644
 index 00000000..d9a56cfa
@@ -958,3 +782,35 @@ index 00000000..73e07de3
 +    try std.testing.expectEqual(@as(usize, 3), count);
 +    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, with.written(), "# TYPE tensorfold:telemetry_feature_info gauge"));
 +}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 2f8f2adb..1d32740e 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -61,6 +61,7 @@ test {
+     _ = @import("http_limits_test.zig");
+     _ = @import("env_defaults_test.zig");
+     _ = @import("done_times_test.zig");
++    _ = @import("request_metrics_test.zig");
+     _ = @import("unread_test.zig");
+     _ = @import("drain_test.zig");
+     _ = @import("model_switch.zig");
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505..060e7cec 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -180,6 +180,7 @@ pub fn metrics(srv: *Server, conn: *Conn, a: Allocator) void {
+ 
+ /// The whole scrape body, built under the switch's lock; false: out of memory (the caller returns).
+ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Snapshot, between: bool) bool {
++    const vision_enabled = if (between) false else if (srv.idle_manager) |m| m.readInfo(srv).vision != null else srv.info.vision != null;
+     if (between) {
+         // a switch holds no resident engine: the stand-in's zeros are no count, and the closed engine is never read
+         srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, .{ .healthy = false }, true)) catch return false;
+@@ -209,6 +210,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     }
+     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
++    api.media_telemetry.render(&out.writer, srv.io, vision_enabled) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
