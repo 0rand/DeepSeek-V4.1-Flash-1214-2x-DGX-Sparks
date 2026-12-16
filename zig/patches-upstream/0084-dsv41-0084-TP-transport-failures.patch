@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0080 bound full RoCE ring waits and surface TP failures
+Subject: [PATCH] dsv41: 0084 bound full RoCE ring waits and surface TP failures
 
 Small posts can exhaust a send ring before reaching the byte limit.
 Use the existing completion deadline in both cases. Let the supervisor

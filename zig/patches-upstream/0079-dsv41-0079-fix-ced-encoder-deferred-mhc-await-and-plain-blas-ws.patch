@@ -122,7 +122,7 @@ index 93b366e6..82b5afb3 100644
          if (lt_mod.Gemm.init(&pb.lt, pb.handle, .{
              .ta = .t,
              .tb = .n,
-@@ -57,21 +69,35 @@ pub const PlainBlas = struct {
+@@ -57,21 +69,34 @@ pub const PlainBlas = struct {
          }, workspace_bytes - 4096)) |warm_val| {
              var warm = warm_val;
              defer warm.deinit();
@@ -144,7 +144,7 @@ index 93b366e6..82b5afb3 100644
          std.heap.page_allocator.destroy(pb);
      }
  
-+    fn workspaceFor(pb: *PlainBlas, stream: cuda.Stream) cuda.DeviceBuffer {
++    fn workspaceFor(pb: *PlainBlas, stream: cuda.Stream) !cuda.DeviceBuffer {
 +        for (pb.streams[0..pb.n_streams], 0..) |h, i| {
 +            if (h == stream.handle) return pb.ws[i];
 +        }
@@ -154,8 +154,7 @@ index 93b366e6..82b5afb3 100644
 +            pb.n_streams += 1;
 +            return pb.ws[idx];
 +        }
-+        const addr: usize = if (stream.handle) |p| @intFromPtr(p) else 0;
-+        return pb.ws[(addr >> 4) % max_streams];
++        return error.TooManyBlasStreams;
 +    }
 +
      /// Row-major OUT[m, n] (stride y_rs) = X[m, k] (stride x_rs) @ W[n, k]^T (stride k), BF16 inputs, FP32 accumulate.
@@ -165,7 +164,7 @@ index 93b366e6..82b5afb3 100644
      }
  
      fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
-+        const ws = pb.workspaceFor(stream);
++        const ws = try pb.workspaceFor(stream);
          const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
          for (pb.entries[0..pb.len]) |*e| {
              if (std.meta.eql(e.key, key)) {

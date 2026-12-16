@@ -24,9 +24,15 @@ declare -A WORKER_DOWN=()
 # bash -c, not the worker's login shell: zsh (common on Sparks) aborts on unmatched globs and reads declare -f output
 # differently.
 worker() {
-  local i=$1; shift
+  local i=$1 cmd; shift
   [[ -z "${WORKER_DOWN[$i]:-}" ]] || return 255
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "bash -c $(printf '%q' "$*")"
+  if (( $# == 1 )); then
+    cmd=$1
+  else
+    printf -v cmd '%q ' "$@"
+    cmd=${cmd% }
+  fi
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "bash -c $(printf '%q' "$cmd")"
 }
 
 # save_log <dir> <rank> <container> <keep>: the container's log (stdout and stderr, with timestamps) gzipped into

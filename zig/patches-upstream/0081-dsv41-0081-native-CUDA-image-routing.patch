@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0077 apply native image routing on both CUDA ranks
+Subject: [PATCH] dsv41: 0081 apply native image routing on both CUDA ranks
 
 0074 injects the image embeddings and supplies the CUDA kernels. Enable
 the Engram keep mask and the visual MoE bias before planning buffers.
@@ -26,7 +26,7 @@ diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/dee
 +            return err;
 +        };
 +        if (vision.images and !cuda_stage.isStaged(o))
-+            try @import("image_opts.zig").admitPrefill(o.own_prefill, try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_PIECES", false));
++            try @import("image_opts.zig").admitPrefill(o.own_prefill);
          var so = try sg.optionsFromEnv();
          if (o.stage_rank != null) so.enabled = false;
          // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
@@ -172,7 +172,7 @@ index f325d920cb3cac3ababac8a31881c1904a78d6a4..c3b04b08409d759414b73f01cd86bd92
  pub fn isVid(t: u32) bool {
      return t >= VBASE;
  }
-@@ -46,6 +52,33 @@ pub fn segmentOptions(f: *const Forward, ids: []const u32) block.Options {
+@@ -46,6 +52,32 @@ pub fn segmentOptions(f: *const Forward, ids: []const u32) block.Options {
      return segmentWith(f.opts, f.images, f.image_bias, ids);
  }
 
@@ -182,12 +182,12 @@ index f325d920cb3cac3ababac8a31881c1904a78d6a4..c3b04b08409d759414b73f01cd86bd92
 +    return o.image_rows == 0 and !o.image_keep;
 +}
 +
-+/// TF_DSV41_IMAGES=native needs the native prefill: TF_DSV41_OWN_PREFILL=0 and TF_DSV41_PREFILL_PIECES=1 prefill an
-+/// image's placeholder ids as text, so a request's image rows would never reach the model.
-+pub fn admitPrefill(own_prefill: bool, pieces: bool) !void {
-+    if (own_prefill and !pieces) return;
++/// TF_DSV41_IMAGES=native needs the native prefill (TF_DSV41_OWN_PREFILL=1); TF_DSV41_PREFILL_PIECES=1 is supported
++/// via per-slot vision buffers in target.zig (0077), while batched pieces/replays skip vision slots.
++pub fn admitPrefill(own_prefill: bool) !void {
++    if (own_prefill) return;
 +    if (!@import("builtin").is_test)
-+        std.log.scoped(.dsv41).err("TF_DSV41_IMAGES=native needs TF_DSV41_OWN_PREFILL=1 and TF_DSV41_PREFILL_PIECES unset (own prefill {}, pieces {})", .{ own_prefill, pieces });
++        std.log.scoped(.dsv41).err("TF_DSV41_IMAGES=native needs TF_DSV41_OWN_PREFILL=1 (own prefill {})", .{own_prefill});
 +    return error.InvalidEnvironment;
 +}
 +
@@ -198,9 +198,8 @@ index f325d920cb3cac3ababac8a31881c1904a78d6a4..c3b04b08409d759414b73f01cd86bd92
 +    try std.testing.expect(textOnly(segmentWith(o, false, false, &.{ 1, vid })));
 +    try std.testing.expect(!textOnly(segmentWith(o, true, true, &.{ 1, vid })));
 +    try std.testing.expect(!textOnly(segmentWith(o, true, false, &.{ 1, vid }))); // keep without the image bias
-+    try admitPrefill(true, false);
-+    try std.testing.expectError(error.InvalidEnvironment, admitPrefill(false, false));
-+    try std.testing.expectError(error.InvalidEnvironment, admitPrefill(true, true));
++    try admitPrefill(true);
++    try std.testing.expectError(error.InvalidEnvironment, admitPrefill(false));
 +}
 +
  test "image options: text segments keep the forward's options, image ones the keep step and their rows" {
@@ -484,3 +483,29 @@ diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/famili
 +        for (result) |err| try t.expectEqual(expected, err);
 +    }
 +}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 4b0b6da9..e1f758c4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -406,7 +406,12 @@ pub const GpuTarget = struct {
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        var has_vision = false;
++        for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) {
++            has_vision = true;
++            break;
++        };
++        if (!has_vision and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+@@ -546,6 +551,7 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
++            if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) continue;
+             if (q.ids.len < 2 or n == segs.len) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);

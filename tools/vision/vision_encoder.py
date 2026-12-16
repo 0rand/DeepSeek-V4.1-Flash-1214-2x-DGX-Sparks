@@ -54,13 +54,16 @@ p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
 a = p.parse_args()
 
-_inf_dir = os.path.join(a.model, "inference")
-if not os.path.isdir(_inf_dir):
-    _inf_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
-sys.path.insert(0, _inf_dir)
-import image_processor as ip  # noqa: E402  (the checkpoint's own code)
+_repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
+_model_inf = os.path.join(a.model, "inference")
+# Prefer the recipe's image_processor (carries EXIF orientation handling) while allowing checkpoint-local vision.py.
+sys.path.insert(0, _repo_inf)
+import image_processor as ip  # noqa: E402
+if os.path.isdir(_model_inf) and os.path.abspath(_model_inf) != os.path.abspath(_repo_inf):
+    sys.path.insert(0, _model_inf)
 import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
+print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
 
 # The reference calls scaled_dot_product_attention on 3D strided views ([heads, n, d] after a
 # transpose), which only the MATH backend takes (42 ms per layer at 3.8k patches on GB10). The same

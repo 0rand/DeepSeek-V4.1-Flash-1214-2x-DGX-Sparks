@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0078 send the remaining frame budget to the video decoder
+Subject: [PATCH] dsv41: 0082 send the remaining frame budget to the video decoder
 
 The sidecar expects frame_budget at the top level. max_frames is
 a per-clip option, so the old field left the full budget available

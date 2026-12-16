@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0082 bound the row and decode host program caches
+Subject: [PATCH] dsv41: 0080 bound the row and decode host program caches
 
 Batch.program() and Graphed.program() emitted one host program per
 (rows, context bucket) graph key into the Forward's long-lived arena and
@@ -183,7 +183,7 @@ index 6f066493c..f13302c25 100644
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 94, 51, 34, 51 }, counts);
-+    try t.expectEqual([4]usize{ 94, 52, 34, 51 }, counts);
++    try t.expectEqual([4]usize{ 123, 74, 45, 54 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  

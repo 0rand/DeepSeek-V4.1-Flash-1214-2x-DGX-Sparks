@@ -25,8 +25,8 @@ def find_bash():
     for cand in [os.environ.get("BASH4"), shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash"]:
         if not cand or not os.path.exists(cand):
             continue
-        out = subprocess.run([cand, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True).stdout.strip()
-        if out.isdigit() and int(out) >= 4:
+        out = subprocess.run([cand, "-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"], capture_output=True, text=True).stdout.strip().split()
+        if len(out) == 2 and out[0].isdigit() and out[1].isdigit() and (int(out[0]), int(out[1])) >= (4, 3):
             return cand
     return None
 
@@ -40,7 +40,7 @@ while [[ "$1" == -o ]]; do shift 2; done
 host=$1; shift
 echo "$host $*" >> "$SIM/ssh.log"
 grep -qxF "$host" "$SIM/unreachable" 2>/dev/null && { echo "ssh: connect to host $host: No route to host" >&2; exit 255; }
-grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
+grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true && "$*" != "bash -c true" ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 mkdir -p "$SIM/home/$host"
 SIM_HOST=$host HOME="$SIM/home/$host" exec BASH -c "$*"
 """
@@ -68,7 +68,7 @@ case "$1" in
            [[ "$*" != *State.Running* ]] || echo true ;;
   stop) stuck "$last" && { echo "Error response from daemon: cannot stop container: $last" >&2; exit 1; }; true ;;
   rm) stuck "$last" && { echo "Error response from daemon: cannot remove container: $last" >&2; exit 1; }
-      grep -vxF "$last" "$d/containers" > "$d/c.new" || true; mv "$d/c.new" "$d/containers" ;;
+      grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
   logs) echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
   run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
@@ -136,6 +136,7 @@ class ScriptTest(unittest.TestCase):
             "VISION": "0",  # the two rank launches are the subject of these tests
             "IMAGES_MODE": "0",
             "CONTAINER_NAME": NAME,
+            "SPARK_ATTIC": "0",    # keep sandboxed tests isolated from host /run/spark-attic
             "MEMGUARD_GIB": "0",   # no background watchdog in a sandbox: start.sh would leave it running when the test ends
             **WORKERS,
         }

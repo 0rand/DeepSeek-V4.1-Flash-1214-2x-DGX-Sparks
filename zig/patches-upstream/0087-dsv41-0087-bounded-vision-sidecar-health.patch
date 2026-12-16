@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0079 bound vision sidecar I/O and report availability
+Subject: [PATCH] dsv41: 0087 bound vision sidecar I/O and report availability
 
 Use the same transport for images and videos. A short, cached ping
 reports sidecar state separately from text health. A failed connection
