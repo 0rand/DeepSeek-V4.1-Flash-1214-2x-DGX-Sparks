@@ -26,14 +26,11 @@ done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
-<<<<<<< ours
 [[ "$SPARK_ATTIC" =~ ^(auto|0|1)$ ]] || die "SPARK_ATTIC must be auto, 0, or 1, not $SPARK_ATTIC"
 [[ "$SPARK_ATTIC_MIB" == auto || ( "$SPARK_ATTIC_MIB" =~ ^[1-9][0-9]*$ && $(( SPARK_ATTIC_MIB % 2 )) -eq 0 ) ]] || \
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
-=======
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
->>>>>>> theirs
 nccl_extra_collect
 check_workers
 need_workers
