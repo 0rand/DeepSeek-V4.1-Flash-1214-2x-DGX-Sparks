@@ -546,7 +546,15 @@ PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
   # A later substitution in the array would mask a failed checkpoint read.
   local f vision_code fingerprint
-  vision_code=$(vision_assets_fingerprint) || return 1
+  # Vision code only matters when the vision path is compiled in. Fingerprinting it
+  # unconditionally made prepared_state fail (and start.sh die) on vision-off deployments
+  # and on any tree without tools/vision staged. VISION is itself a field below, so
+  # toggling vision on or off still changes the marker.
+  if [[ "${VISION:-1}" == 1 ]]; then
+    vision_code=$(vision_assets_fingerprint) || return 1
+  else
+    vision_code=none
+  fi
   fingerprint=$(set -o pipefail; model_fingerprint) || return 1
   f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"

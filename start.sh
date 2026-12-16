@@ -484,7 +484,6 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     ${ATTIC_VOL_R1} \
     $(envs "${ENGINE_ENV[@]}" "${WORKER_METRICS_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
-
     $(rank_nccl_env 1) \
     $IMAGE $cmd1"
 
