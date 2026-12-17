@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-18 (v1.4.4)
+
+- **Vision gallery checker (`tools/vision_order.py`):** Frame each centered `224×160` solid color swatch on a neutral `#808080` gray surround with a 4 px `#282828` border (still unmarked, text-free, pure stdlib PNG) so zero-spatial-gradient flat cards no longer collapse in ViT LayerNorm; verified `22/22` live pass (`single: 6/6`, `mixed: 8/8`, `similar: 8/8`, `repeated_first: 0`).
+
 ## 2026-12-17 (v1.4.3)
 
 ### Critical & High Fixes
