@@ -56,10 +56,18 @@ vision_preflight() {
     fi
   else
     VISION_BIND="${VISION_HOST:-127.0.0.1}"
-    VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
+    if [[ -z "$VISION_ADDR" ]]; then
+      if [[ "$VISION_BIND" == 0.0.0.0 ]]; then
+        VISION_ADDR="127.0.0.1:$VISION_PORT"
+      else
+        VISION_ADDR="$VISION_BIND:$VISION_PORT"
+      fi
+    fi
   fi
   [[ "${VISION_ADDR##*:}" == "$VISION_PORT" ]] || die "VISION_ADDR must use VISION_PORT"
-  for host in "$VISION_BIND" "${VISION_ADDR%:*}"; do
+  local dial_host="${VISION_ADDR%:*}"
+  [[ "$dial_host" != 0.0.0.0 ]] || die "VISION_ADDR cannot use wildcard address 0.0.0.0"
+  for host in "$VISION_BIND" "$dial_host"; do
     if [[ "$host" == localhost ]]; then
       [[ "$VISION_ON_WORKER" == 0 ]] || die "VISION_ON_WORKER=1 cannot use loopback address $host"
       continue
@@ -70,6 +78,11 @@ vision_preflight() {
       die "VISION_ON_WORKER=1 cannot use loopback address $host"
     fi
   done
+  if [[ "$VISION_BIND" != 0.0.0.0 && "$VISION_BIND" != "$dial_host" ]]; then
+    if ! [[ "$VISION_ON_WORKER" == 0 && ( "$VISION_BIND" == 127.0.0.1 || "$VISION_BIND" == localhost ) && ( "$dial_host" == 127.0.0.1 || "$dial_host" == localhost ) ]]; then
+      die "VISION_HOST ($VISION_BIND) must match VISION_ADDR host ($dial_host) or be 0.0.0.0"
+    fi
+  fi
 }
 
 # start.lock stays held throughout foreground serving. Serialize sidecar replacements separately.
@@ -78,6 +91,11 @@ vision_lock() {
   mkdir -p "$STATE_DIR"
   exec 9>"$STATE_DIR/vision.lock"
   flock -n 9 || die "another vision launch is in progress"
+}
+
+vision_unlock() {
+  (( DRY )) && return 0
+  exec 9>&-
 }
 
 start_vision() {
@@ -90,17 +108,18 @@ start_vision() {
       log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
     else
       # Stage files on the worker BEFORE stopping any live sidecar so transfer failures keep it up.
-      worker 1 "rm -rf \$HOME/.cache/dsv41-tensorfold/vision.staging && mkdir -p \$HOME/.cache/dsv41-tensorfold/vision.staging" \
+      worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" && mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging"' \
         || die "could not prepare vision staging dir on $(worker_host 1)"
-      tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision.staging -xf -" \
+      tar -C "$PWD/tools/vision" -cf - . | worker 1 'test -n "$HOME" && tar -C "$HOME/.cache/dsv41-tensorfold/vision.staging" -xf -' \
         || die "could not copy vision files to $(worker_host 1)"
-      worker 1 "rm -rf \$HOME/.cache/dsv41-tensorfold/vision && mv \$HOME/.cache/dsv41-tensorfold/vision.staging \$HOME/.cache/dsv41-tensorfold/vision" \
+      worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision" && mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"' \
         || die "could not activate staged vision files on $(worker_host 1)"
       [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
       log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
       local wcmd
-      wcmd="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
+      wcmd='test -n "$HOME" && '
+      wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
       local a
       for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
       wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
@@ -110,11 +129,11 @@ start_vision() {
       wcmd+=" --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
       for _ in $(seq 1 "$VISION_WAIT"); do
-        worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
+        vision_ready "$VISION_ADDR" && break
         sleep 1
       done
-      worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" \
-        || die "vision sidecar failed to listen on $(worker_host 1) $VISION_BIND:$VISION_PORT (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
+      vision_ready "$VISION_ADDR" \
+        || die "vision sidecar failed health check from rank 0 at $VISION_ADDR on $(worker_host 1) (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
     fi
   else
     if (( DRY )); then
@@ -133,10 +152,10 @@ start_vision() {
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
           --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
       for _ in $(seq 1 "$VISION_WAIT"); do
-        ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
+        vision_ready "$VISION_ADDR" && break
         sleep 1
       done
-      ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on $VISION_BIND:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
+      vision_ready "$VISION_ADDR" || die "vision sidecar failed health check at $VISION_ADDR (check: docker logs $VISION_CONTAINER)"
     fi
   fi
 }
@@ -167,6 +186,7 @@ if [[ "$MODE" == vision ]]; then
     fi
   fi
   start_vision
+  vision_unlock
   exit 0
 fi
 check_prefill_rows
@@ -462,6 +482,7 @@ fi
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
 start_vision
+vision_unlock
 
 ATTIC_VOL_R1=""
 ATTIC_ENV_R1=()

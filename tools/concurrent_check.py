@@ -62,14 +62,14 @@ def strict_json_loads(text):
 
 def events(response, stream):
     if not stream:
-        yield json.load(response)
+        yield strict_json_loads(response.read().decode("utf-8"))
         return
     for line in response:
         if line.startswith(b"data:"):
             data = line[5:].strip()
             if data == b"[DONE]":
                 return
-            yield json.loads(data)
+            yield strict_json_loads(data.decode("utf-8"))
     raise ValueError("truncated stream")
 
 

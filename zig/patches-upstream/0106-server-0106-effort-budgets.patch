@@ -1,37 +1,53 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 902c57ea96886e021cfe79327a7e148487a96911 Mon Sep 17 00:00:00 2001
 From: Nilo Lemos <NiloLemos@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 21:50:38 +0200
-Subject: [PATCH] server: 0106 opt-in per-effort reasoning token budgets
- (--thinking-budget-low/-medium)
+Subject: [PATCH 106/106] server: 0106 opt-in per-effort reasoning token
+ budgets (--thinking-budget-low/-medium)
 
 Based on PR #220 (NiloLemos), hardened per Codex review: preserves explicit thinking_budget=0 without overriding, selects on requested effort (with server default fallback) before template coercion, validates non-negative u32 CLI values, includes non-zero budgets in execution-witness preparation digest, and adds unit tests.
 ---
- zig/src/server/chat.zig          | 41 +++++++++++++++++++++++++++++++-
- zig/src/server/cli.zig           | 25 +++++++++++++++++++
- zig/src/server/cli_args.zig      |  4 ++++
- zig/src/server/serve.zig         |  2 ++
- zig/src/server/server_config.zig |  2 ++
- zig/src/server/witness_parts.zig |  8 +++++++
- 6 files changed, 81 insertions(+), 1 deletion(-)
+ zig/src/server/chat.zig          | 64 +++++++++++++++++++++++++++++++-
+ zig/src/server/cli.zig           | 25 +++++++++++++
+ zig/src/server/cli_args.zig      |  4 ++
+ zig/src/server/fields.zig        |  9 ++++-
+ zig/src/server/main.zig          |  2 +-
+ zig/src/server/openai.zig        |  1 +
+ zig/src/server/serve.zig         |  2 +
+ zig/src/server/server_config.zig |  2 +
+ zig/src/server/witness_parts.zig |  8 ++++
+ 9 files changed, 113 insertions(+), 4 deletions(-)
 
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 1661d360..5d6a158d 100644
+index 1661d360..93138449 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -316,6 +316,44 @@ pub const Prepared = struct {
+@@ -82,6 +82,8 @@ pub const Input = struct {
+     prefill: bool = false,
+     /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+     prediction: []const []const u8 = &.{},
++    /// Original client-requested reasoning_effort before template coercion (used for per-effort budgets).
++    requested_effort: ?[]const u8 = null,
+ 
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+     pub fn promptRows(input: Input) ?u8 {
+@@ -316,6 +318,62 @@ pub const Prepared = struct {
  };
  
  /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
 +/// The reasoning budget of a request without an explicit thinking_budget: its requested effort's
 +/// (--thinking-budget-low/-medium), else --thinking-budget. An explicit thinking_budget (including 0)
 +/// takes precedence and is not overridden by per-effort defaults.
-+fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) i64 {
++fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) error{InvalidBudget}!u32 {
 +    if (budget_field) |bf| {
 +        if (bf != .null) {
-+            if (bf.int64()) |explicit| return if (explicit > 0) explicit else 0;
++            const explicit = bf.int64() orelse return error.InvalidBudget;
++            if (explicit < 0 or explicit > std.math.maxInt(u32)) return error.InvalidBudget;
++            if (explicit > 0) return @intCast(explicit);
 +        }
 +    }
-+    return effortBudget(config, requested_effort);
++    const eff = effortBudget(config, requested_effort);
++    if (eff <= 0) return 0;
++    return @intCast(@min(eff, std.math.maxInt(u32)));
 +}
 +
 +fn effortBudget(config: anytype, effort: ?[]const u8) i64 {
@@ -42,7 +58,7 @@ index 1661d360..5d6a158d 100644
 +    return if (named > 0) named else config.thinking_budget;
 +}
 +
-+test "effortBudget and resolveThinkingBudget: explicit zero stays zero, omitted/null uses requested effort" {
++test "effortBudget and resolveThinkingBudget: zero inherits effort/global default, invalid refused, positive overrides" {
 +    const C = struct { thinking_budget: i64 = 0, thinking_budget_low: i64 = 1024, thinking_budget_medium: i64 = 4096 };
 +    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "low"));
 +    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "minimal"));
@@ -50,29 +66,51 @@ index 1661d360..5d6a158d 100644
 +    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, "high"));
 +    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, null));
 +    try std.testing.expectEqual(@as(i64, 8000), effortBudget(C{ .thinking_budget = 8000, .thinking_budget_low = 0 }, "low"));
-+    // explicit 0 must NOT be overridden by per-effort or global defaults
-+    try std.testing.expectEqual(@as(i64, 0), resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "low"));
++    // explicit 0 inherits configured effort/global default (matching TensorFold contract)
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "low"));
++    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "high"));
 +    // explicit positive wins over effort budget
-+    try std.testing.expectEqual(@as(i64, 256), resolveThinkingBudget(C{}, .{ .int = "256" }, "low"));
++    try std.testing.expectEqual(@as(u32, 256), try resolveThinkingBudget(C{}, .{ .int = "256" }, "low"));
++    // out-of-range explicit budgets must be refused, never silently disabled/saturated/fallen through
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "-1" }, "low"));
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "4294967296" }, "low"));
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "9223372036854775808" }, "low"));
 +    // omitted or null falls back to requested effort budget
-+    try std.testing.expectEqual(@as(i64, 1024), resolveThinkingBudget(C{}, null, "low"));
-+    try std.testing.expectEqual(@as(i64, 4096), resolveThinkingBudget(C{}, .null, "medium"));
-+    try std.testing.expectEqual(@as(i64, 8000), resolveThinkingBudget(C{ .thinking_budget = 8000 }, null, "high"));
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, "low"));
++    try std.testing.expectEqual(@as(u32, 4096), try resolveThinkingBudget(C{}, .null, "medium"));
++    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, null, "high"));
++    // thinkingFields preserves raw_effort before template coercion so low/medium budgets still fire on high-only templates
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: Cx = .{ .a = arena.allocator() };
++    const body = (try json.parse(arena.allocator(), "{\"reasoning_effort\":\"low\"}")).ok;
++    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"});
++    try std.testing.expectEqualStrings("high", tf.effort.?);
++    try std.testing.expectEqualStrings("low", tf.raw_effort.?);
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
 +}
 +
  pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
      const a = cx.a;
      var input = initial;
-@@ -448,7 +486,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+@@ -448,13 +506,15 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
      errdefer srv.release(false, request);
      if (reasoning) {
          const budget_field = f.get("thinking_budget");
 -        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
-+        const requested_effort = asked orelse srv.config.reasoning_effort;
-+        const budget: i64 = resolveThinkingBudget(srv.config, budget_field, requested_effort);
++        const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
++        const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
++            return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
          if (budget > 0 and !srv.info.capability(.thinking_budget))
              return cx.refuse("thinking_budget is not supported by this native engine");
          if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
++            if (budget > 0) request.think_budget = budget;
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+         }
 diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
 index feb68ed9..2eb16765 100644
 --- a/zig/src/server/cli.zig
@@ -135,6 +173,75 @@ index d141340d..a5aa04f7 100644
      thinking_reserve: i64 = 0,
      loop_guard: bool = false,
      loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index 40cdec43..b280a294 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -96,6 +96,10 @@ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
+             const count = n.int64() orelse return cx.refuse("strict output token limits are 1 to 32768");
+             if (count < 1 or count > 32768) return cx.refuse("strict output token limits are 1 to 32768");
+         }
++        if (std.mem.eql(u8, name, "thinking_budget")) {
++            const count = n.int64() orelse return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
++            if (count < 0 or count > std.math.maxInt(u32)) return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
++        }
+         if (std.mem.eql(u8, name, "min_p") and !(n.float >= 0 and n.float <= 1)) return cx.refuse("min_p must be between 0 and 1, or null");
+         if (std.mem.eql(u8, name, "repetition_penalty")) {
+             const f: f32 = @floatCast(n.float);
+@@ -225,7 +229,7 @@ fn thinkingSwitch(v: ?Value) ?bool {
+     return null;
+ }
+ 
+-pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null, clear: ?bool = null };
++pub const Thinking = struct { effort: ?[]const u8 = null, raw_effort: ?[]const u8 = null, enable: ?bool = null, clear: ?bool = null };
+ 
+ /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
+ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.Refused!Thinking {
+@@ -246,16 +250,19 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+     };
+     if (effort) |e| {
+         if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        out.raw_effort = e.string;
+         out.effort = coerceEffort(e.string, levels);
+         out.enable = !std.mem.eql(u8, e.string, "none");
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+         if (out.enable.? and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (out.enable.? and out.raw_effort != null and std.mem.eql(u8, out.raw_effort.?, "none")) out.raw_effort = null;
+     };
+     if (top) |on| {
+         out.enable = on;
+         if (on and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (on and out.raw_effort != null and std.mem.eql(u8, out.raw_effort.?, "none")) out.raw_effort = null;
+     }
+     if (kw_object) if (kwargs) |k| if (k.get("clear_thinking")) |c| if (c != .null) {
+         if (c != .bool) return cx.refuse("chat_template_kwargs.clear_thinking must be true or false");
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 9288eaa6..56710451 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -37,7 +37,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
+     " [--recall-gib RECALL_GIB] [--recall-read-only] [--max-tokens MAX_TOKENS]" ++
+     " [--temperature TEMPERATURE] [--top-p TOP_P] [--top-k TOP_K] [--min-p MIN_P] [--prompt-seed]" ++
+     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
+-    " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
++    " [--thinking-budget THINKING_BUDGET] [--thinking-budget-low N] [--thinking-budget-medium N] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
+     " [--drafter DRAFTER]" ++
+     " [--glp FILE] [--glp-alpha ALPHA]" ++
+     " [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS] [--allow-switch NAME_OR_DIR]" ++
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index a7685f43..0f66b0db 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -172,6 +172,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     if (thinking.clear) |c| try sampling.put(cx.a, "clear_thinking", .{ .bool = c });
+     if (body.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try sampling.put(cx.a, "hidden_tools", h);
+     input.fields = .{ .object = sampling };
++    input.requested_effort = thinking.raw_effort;
+     input.explicit_off = client_thinking and !(thinking.enable orelse true);
+     if (body.get("handover")) |hv| input.scope = try @import("handover_routes.zig").scopeOf(srv, cx, hv);
+     const streamed = if (body.get("stream")) |s| s.truthy() else false;
 diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
 index a78817ac..9c94cd0a 100644
 --- a/zig/src/server/serve.zig

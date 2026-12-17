@@ -1,17 +1,17 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From cfbe230169560443da0a02bdfdb5fa72a51f518f Mon Sep 17 00:00:00 2001
 From: npushkarev <50876734+npushkarev@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 21:48:45 +0200
-Subject: [PATCH] dsv41: 0095 Kernels-owned per-stream pfd_fp8_scratch to fix
- PF_TBO CUDA race
+Subject: [PATCH 095/106] dsv41: 0095 Kernels-owned per-stream pfd_fp8_scratch
+ to fix PF_TBO CUDA race
 
 Based on PR #236 (npushkarev), hardened per Codex review: moves the 8-slot per-stream FP8 scratch table out of process-global state into Kernels ownership, frees every DeviceBuffer in Kernels.deinit() before CUDA context teardown, guards table access with an atomic lock, cleans up slots on allocation failure, and adds unit tests for stream isolation, sync-before-free growth, eviction, allocation failure, and teardown/reopen.
 ---
  zig/src/families/deepseek_v41/kernels.zig     |   7 +-
- zig/src/families/deepseek_v41/kernels_ops.zig | 281 ++++++++++++++++--
- 2 files changed, 257 insertions(+), 31 deletions(-)
+ zig/src/families/deepseek_v41/kernels_ops.zig | 304 ++++++++++++++++--
+ 2 files changed, 276 insertions(+), 35 deletions(-)
 
 diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
-index 39b8e5f3..0bda48de 100644
+index 39b8e5f3..f80667a9 100644
 --- a/zig/src/families/deepseek_v41/kernels.zig
 +++ b/zig/src/families/deepseek_v41/kernels.zig
 @@ -94,6 +94,7 @@ pub const Kernels = struct {
@@ -30,15 +30,15 @@ index 39b8e5f3..0bda48de 100644
          const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
          comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
          var loaded: usize = 0;
-@@ -124,6 +126,8 @@ pub const Kernels = struct {
-             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
-             break :blk lm;
-         });
+@@ -119,6 +121,8 @@ pub const Kernels = struct {
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
 +        k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
 +        errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
-         k.plain_blas = plain_blas.PlainBlas.init(d) catch |e| blk: {
-             std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
-             break :blk null;
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
 @@ -176,6 +180,7 @@ pub const Kernels = struct {
  
      pub fn deinit(k: *Kernels) void {
@@ -57,10 +57,10 @@ index 39b8e5f3..0bda48de 100644
  
      pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
 diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
-index f2550177..fd840c89 100644
+index f2550177..73c3de5e 100644
 --- a/zig/src/families/deepseek_v41/kernels_ops.zig
 +++ b/zig/src/families/deepseek_v41/kernels_ops.zig
-@@ -339,9 +339,152 @@ pub const topk_keys = struct {
+@@ -339,9 +339,165 @@ pub const topk_keys = struct {
      pub const max_k = 1024;
  };
  
@@ -136,10 +136,23 @@ index f2550177..fd840c89 100644
 +        return !std.mem.eql(u8, std.mem.span(v), "0");
 +    }
 +
-+    pub fn ensure(sc: *PfdFp8Scratch, s: cuda.Stream, need: usize) !u64 {
++    pub const Lease = struct {
++        sc: *PfdFp8Scratch,
++        ptr: u64,
++
++        pub fn release(l: Lease) void {
++            l.sc.unlock();
++        }
++    };
++
++    /// Acquire the scratch buffer for `s` and keep the lock held until `release()`
++    /// so concurrent callers cannot grow/evict the allocation or interleave quant+GEMM
++    /// on the same stream before both kernels are enqueued.
++    pub fn acquire(sc: *PfdFp8Scratch, s: cuda.Stream, need: usize) !Lease {
 +        sc.lock();
-+        defer sc.unlock();
-+        return ensureCore(cuda.DeviceBuffer, &sc.slots, &sc.evict_next, s.handle, need, CudaOps{ .s = s });
++        errdefer sc.unlock();
++        const ptr = try ensureCore(cuda.DeviceBuffer, &sc.slots, &sc.evict_next, s.handle, need, CudaOps{ .s = s });
++        return .{ .sc = sc, .ptr = ptr };
 +    }
 +
 +    fn ensureCore(
@@ -213,7 +226,7 @@ index f2550177..fd840c89 100644
  
      pub fn go(o: Ops, f: cuda.Function, grid: [3]usize, block: usize, shared: u32, cluster: ?cuda.Dim3, a: *cuda.Args) !void {
          try cuda.launch.launch(f, .{ .grid = .{ .x = dim(grid[0]), .y = dim(grid[1]), .z = dim(grid[2]) }, .block = .{ .x = dim(block) }, .shared = shared, .cluster = cluster }, o.s, a);
-@@ -442,42 +585,18 @@ pub const Ops = struct {
+@@ -442,44 +598,21 @@ pub const Ops = struct {
          try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
      }
  
@@ -255,11 +268,16 @@ index f2550177..fd840c89 100644
                  const x8_bytes = (M * K + 255) & ~@as(usize, 255);
                  const xsc_bytes = M * @sizeOf(f32);
 -                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
-+                const base = try sc.ensure(o.s, x8_bytes + xsc_bytes);
-                 const x8_ptr = base;
-                 const xsc_ptr = base + x8_bytes;
+-                const x8_ptr = base;
+-                const xsc_ptr = base + x8_bytes;
++                const lease = try sc.acquire(o.s, x8_bytes + xsc_bytes);
++                defer lease.release();
++                const x8_ptr = lease.ptr;
++                const xsc_ptr = lease.ptr + x8_bytes;
                  var qargs: cuda.Args = .{};
-@@ -508,12 +627,12 @@ pub const Ops = struct {
+                 qargs.add(x_ptr);
+                 qargs.add(x_dtype);
+@@ -508,14 +641,15 @@ pub const Ops = struct {
          const M: usize = @intCast(a.M);
          const K: usize = @intCast(a.K);
          const N: usize = @intCast(a.N);
@@ -271,11 +289,16 @@ index f2550177..fd840c89 100644
                  const x8_bytes = (M * K + 255) & ~@as(usize, 255);
                  const xsc_bytes = M * @sizeOf(f32);
 -                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
-+                const base = try sc.ensure(o.s, x8_bytes + xsc_bytes);
-                 const x8_ptr = base;
-                 const xsc_ptr = base + x8_bytes;
+-                const x8_ptr = base;
+-                const xsc_ptr = base + x8_bytes;
++                const lease = try sc.acquire(o.s, x8_bytes + xsc_bytes);
++                defer lease.release();
++                const x8_ptr = lease.ptr;
++                const xsc_ptr = lease.ptr + x8_bytes;
                  var qargs: cuda.Args = .{};
-@@ -762,3 +881,105 @@ test "mhc instances follow dispatch" {
+                 qargs.add(a.xh);
+                 qargs.add(x8_ptr);
+@@ -762,3 +896,105 @@ test "mhc instances follow dispatch" {
      try std.testing.expectError(error.Shape, mhc_pf.instance(p, 1, false, true));
      try std.testing.expectEqual(@as(u32, 47872), mhc_pf.smem(false));
  }

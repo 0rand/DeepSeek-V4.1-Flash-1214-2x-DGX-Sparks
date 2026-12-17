@@ -130,6 +130,19 @@ class ConcurrentTests(unittest.TestCase):
         ]
         with self.assertRaises(ValueError):
             check.inspect(conflict, True, True)
+        # Duplicate outer JSON keys (non-streaming and SSE) must be rejected so hidden markers/wrong names cannot slip through.
+        dup_content = (
+            '{"choices":[{"message":{"content":"' + check.MARKERS[0] + '","content":"clean"},"finish_reason":"stop"}]}'
+        ).encode("utf-8")
+        rc, _, result = self.run_cli(["--streams", "1"], dup_content, 1)
+        self.assertEqual((rc, result[-1]["totals"]), (1, {"request_or_protocol_error": 1}))
+        dup_sse_name = (
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",'
+            b'"function":{"name":"wrong_tool","name":"save_label","arguments":"{\\"label\\":\\"bicycle\\"}"}}]},'
+            b'"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n'
+        )
+        rc, _, result = self.run_cli(["--streams", "1", "--stream", "--tool"], dup_sse_name, 1)
+        self.assertEqual((rc, result[-1]["totals"]), (1, {"request_or_protocol_error": 1}))
 
 
 if __name__ == "__main__":

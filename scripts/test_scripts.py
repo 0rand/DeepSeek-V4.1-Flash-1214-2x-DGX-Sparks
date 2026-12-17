@@ -408,6 +408,9 @@ detect_links() {
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
             ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_HOST": "10.0.0.1", "VISION_ADDR": "10.0.0.2:18950"}, "must match VISION_ADDR"),
         ]:
             with self.subTest(extra=extra):
                 code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
@@ -415,6 +418,76 @@ detect_links() {
                 self.assertIn(msg, out)
                 self.assertEqual(self.left("head"), [NAME], out)
                 self.assertEqual(self.left("w1"), [NAME], out)
+
+    def test_vision_ready_checks_protocol_and_rejects_unrelated_listener(self):
+        import socket, struct, threading
+
+        def serve(mode):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def run():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(2)
+                        if mode == "pong":
+                            raw_len = conn.recv(4)
+                            (n,) = struct.unpack("<I", raw_len)
+                            _ = conn.recv(n)
+                            pong = b'{"ok":true}'
+                            conn.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                        else:
+                            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            return port, th
+
+        good_port, t1 = serve("pong")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{good_port}"')
+        t1.join(timeout=2)
+        self.assertEqual(code, 0, out)
+
+        bad_port, t2 = serve("http")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{bad_port}"')
+        t2.join(timeout=2)
+        self.assertNotEqual(code, 0, out)
+
+    def test_vision_host_wildcard_defaults_head_dial_to_loopback(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "0", "VISION_HOST": "0.0.0.0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("0.0.0.0:18950", out)
+
+    def test_vision_staging_quotes_worker_home_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="worker home ") as wdir:
+            wpath = Path(wdir)
+            (wpath / "sentinel").write_text("keep")
+            # Run the exact staging snippet from start.sh with a worker HOME containing spaces.
+            code, out = self.run_script([
+                "-c",
+                'HOME="$1"; test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& rm -rf "$HOME/.cache/dsv41-tensorfold/vision" '
+                '&& mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"',
+                "_", str(wpath),
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertTrue((wpath / "sentinel").exists())
+            self.assertTrue((wpath / ".cache/dsv41-tensorfold/vision").is_dir())
+
+    def test_vision_lock_released_after_start_vision(self):
+        src = (ROOT / "start.sh").read_text()
+        self.assertIn("start_vision\nvision_unlock", src)
 
     def test_vision_restart_needs_rank_0_with_the_same_endpoint(self):
         code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})

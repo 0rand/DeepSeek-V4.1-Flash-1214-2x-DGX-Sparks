@@ -25,6 +25,7 @@ scp() { :; }
 ssh() { exit 88; }
 tar() { :; }
 ss() { if [[ "$*" == *:18950* ]]; then echo LISTEN; fi; }
+vision_ready() { :; }
 worker() {
   shift
   if (( $# == 1 )); then NODE=worker bash -ec "$1"; else NODE=worker "$@"; fi
