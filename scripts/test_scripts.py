@@ -329,6 +329,7 @@ class StartRestart(ScriptTest):
 detect_links() {
   MASTER_ADDR=127.0.0.1
   NODE_DEV=(fake fake); NODE_HCAS=(fake fake); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1)
+  LINK_WORKER_ADDR[1]=192.0.2.11
 }
 """)
         # the serve-flag check reads the image's capabilities: nothing to read here
@@ -343,6 +344,31 @@ detect_links() {
 
     def prepared(self):
         return (self.sim / "events").exists()
+
+    def test_cold_vision_dry_run_resolves_the_sidecar_and_both_ranks(self):
+        # The automatically detected worker address only exists after detect_links.
+        for settings, host in [
+            ({"VISION_ON_WORKER": "0"}, "127.0.0.1"),
+            ({"VISION_ON_WORKER": "1"}, "192.0.2.11"),
+            ({"VISION_ON_WORKER": "1", "VISION_ADDR": "192.0.2.12:18951"}, "192.0.2.12"),
+        ]:
+            with self.subTest(settings=settings):
+                env = {"VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+                       "DRY_RUN": "1", "PREPARE": "auto", **settings}
+                code, out = self.run_script([
+                    "-c", 'source scripts/config.sh && source scripts/nodes.sh && '
+                          'mkdir -p "$STATE_DIR" && write_prepared_marker',
+                ], env)
+                self.assertEqual(code, 0, out)
+                code, out = self.run_script(["start.sh"], env)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("scripts/prepare.sh would run", out)
+                address = host + ":18951"
+                sidecar = [s for s in out.splitlines() if "[dry-run] vision sidecar" in s]
+                self.assertEqual(len(sidecar), 1, out)
+                self.assertIn(address, sidecar[0])
+                self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
+                self.assertEqual(self.launched(), [], out)
 
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
