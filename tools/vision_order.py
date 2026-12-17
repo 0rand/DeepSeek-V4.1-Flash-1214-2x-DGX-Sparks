@@ -13,13 +13,29 @@ import zlib
 import checklib
 
 
+def card_pixels(rgb):
+    """Unmarked 384 x 256 RGB scanlines: centered 224 x 160 solid swatch on a neutral gray frame.
+
+    A flat 100%-uniform image has zero spatial gradient and collapses inside ViT LayerNorm across
+    repeated cards (even at full FP8); adding a fixed neutral frame keeps every card unmarked while
+    giving the vision tower real spatial contrast.
+    """
+    gray = bytes.fromhex("808080")
+    border = bytes.fromhex("282828")
+    fill = bytes.fromhex(rgb)
+    row_gray = b"\0" + gray * 384
+    row_edge = b"\0" + gray * 76 + border * 232 + gray * 76
+    row_fill = b"\0" + gray * 76 + border * 4 + fill * 224 + border * 4 + gray * 76
+    return row_gray * 44 + row_edge * 4 + row_fill * 160 + row_edge * 4 + row_gray * 44
+
+
 def card(rgb):
     """Opaque, unmarked 384 x 256 RGB PNG with no filename or ancillary chunks."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     header = struct.pack(">IIBBBBB", 384, 256, 8, 2, 0, 0, 0)
-    pixels = (b"\0" + bytes.fromhex(rgb) * 384) * 256
+    pixels = card_pixels(rgb)
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels))
            + chunk(b"IEND", b""))
     return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
@@ -51,7 +67,7 @@ def messages(order):
     for key, color in zip(keys(len(order)), order):
         content.extend([{"type": "text", "text": key + "\n"}, CARDS[color]])
     content.append({"type": "text", "text": (
-        "Give exactly one lowercase solid color for each attached picture. "
+        "Give exactly one lowercase color for the centered colored rectangle in each attached picture. "
         "Use the printed p-number as the key, even when labels repeat. Choose from " + ", ".join(COLORS) + ". "
         "Name the entire picture once regardless of the number of pieces. Return only the requested JSON object.")})
     return [{"role": "user", "content": content}]

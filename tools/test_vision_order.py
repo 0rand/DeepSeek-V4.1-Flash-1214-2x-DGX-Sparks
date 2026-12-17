@@ -31,7 +31,7 @@ class OrderTests(unittest.TestCase):
                 self.assertEqual(content[2 * i]["text"], "p%d\n" % (i + 1))
                 url = content[2 * i + 1]["image_url"]["url"]
                 pixels = zlib.decompress(base64.b64decode(url.split(",")[1])[41:-16])
-                self.assertEqual(pixels, (b"\0" + bytes.fromhex(order.COLORS[name]) * 384) * 256)
+                self.assertEqual(pixels, order.card_pixels(order.COLORS[name]))
 
     def test_mapping_and_repeated_first(self):
         def grade(text, reason="stop"):
