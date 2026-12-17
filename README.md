@@ -98,7 +98,15 @@ Common operations:
 docker logs -f dsv41-1017-exl3-tf                  # rank 0 logs
 ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
 python3 tools/bench.py --suite decode,multi --streams 4
+python3 tools/vision_order.py                       # optional, requires vision and eight images per request
 ```
+
+The optional order check sends 22 requests one at a time to the running server. It compares six single-color
+controls with two sets of eight rotated galleries, including repeated colors. Use `--url`, `--model` and
+`--api-key-file` as needed. No external images or downloads are involved. Each line is JSON. The summary
+counts exact mappings by group and how often every slot names the first card's color. Exit status 0 means
+all checks passed, 1 means at least one answer failed, and 2 signals a request error. An incorrect order
+does not identify which part of the vision path caused it.
 
 ---
 
