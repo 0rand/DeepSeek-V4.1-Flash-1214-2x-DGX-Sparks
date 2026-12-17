@@ -25,7 +25,7 @@ import urllib.parse
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from client import API_URL, WORDS, _api_key  # noqa: E402
+from client import API_URL, MODEL, WORDS, _api_key  # noqa: E402
 
 
 def make_prose(target_tokens: int, seed: int, salt: str) -> str:
@@ -92,9 +92,9 @@ def stream_chat(base_url: str, body: dict, timeout: float = 300.0) -> dict:
             error = f"HTTP {resp.status}: {resp.read(300).decode(errors='replace')}"
             return {"error": error, "elapsed_s": time.perf_counter() - t_start}
 
-        # Read raw chunks/lines immediately without waiting for buffer fill
+        # Read SSE lines via resp.readline() so HTTP/1.1 chunked framing is decoded cleanly
         while True:
-            raw = resp.fp.readline()
+            raw = resp.readline()
             if not raw:
                 break
             line = raw.decode("utf-8", errors="replace").strip()
@@ -305,13 +305,12 @@ def run_tool_stream(url: str, model: str, salt: str) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default=API_URL)
-    ap.add_argument("--model", default=os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1214"))
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--suite", default="steady_c2,steady_c4,interrupted_c2,interrupted_c3,tool_stream")
     ap.add_argument("--salt", default=f"sm{int(time.time()) % 100000}")
     ap.add_argument("--json", dest="out_json", help="write full JSON summary")
     args = ap.parse_args()
 
-    suites = [s.strip() for s in args.suite.split(",") if s.strip()]
     runners = {
         "steady_c2": lambda: run_steady(args.url, args.model, 2, args.salt),
         "steady_c4": lambda: run_steady(args.url, args.model, 4, args.salt),
@@ -319,6 +318,7 @@ def main() -> int:
         "interrupted_c3": lambda: run_interrupted(args.url, args.model, 3, args.salt),
         "tool_stream": lambda: run_tool_stream(args.url, args.model, args.salt),
     }
+    suites = list(runners) if args.suite.strip().lower() == "all" else [s.strip() for s in args.suite.split(",") if s.strip()]
 
     results = []
     print(f"Smoothness benchmark -> {args.url} (model={args.model}, salt={args.salt})", flush=True)

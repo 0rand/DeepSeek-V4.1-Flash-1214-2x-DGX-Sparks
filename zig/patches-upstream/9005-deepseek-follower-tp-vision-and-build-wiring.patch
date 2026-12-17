@@ -173,7 +173,7 @@ index 809ca48a..e9bcc116 100644
      lead.close();
  }
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 6813558b..94e4edd9 100644
+index d1d7c534..17b73cbc 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -86,6 +86,16 @@ pub const Model = struct {
@@ -227,7 +227,7 @@ index 6813558b..94e4edd9 100644
          m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
          // TF_DSV41_PROMPT_TAIL: the prompt's last token as the first decode row
          m.gt.prompt_tail = try @import("serve_knobs.zig").promptTail(&@import("serve_knobs.zig").env);
-@@ -471,6 +487,7 @@ pub const Model = struct {
+@@ -475,6 +491,7 @@ pub const Model = struct {
          if (m.dev_arena) |x| x.endBoot(m.tcfg.rank); // TF_DSV41_ARENA=pack: boot's buffers in, the rest as before
          // the boot check on the boot's own figures: what it took, the dip below idle, the hard floor
          if (m.boot_check) |b| try kvs.afterBoot(b);
@@ -236,10 +236,10 @@ index 6813558b..94e4edd9 100644
              fn wait(c: @TypeOf(comm)) !void {
                  try c.barrier();
 diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
-index af6c5bcf..cacfa134 100644
+index 3eb1d42f..34b376c9 100644
 --- a/zig/src/families/deepseek_v41/draft/iface.zig
 +++ b/zig/src/families/deepseek_v41/draft/iface.zig
-@@ -53,6 +53,8 @@ pub const Target = struct {
+@@ -56,6 +56,8 @@ pub const Target = struct {
          available: ?*const fn (*anyopaque, u32) bool = null,
          /// Before `prefill`: the request's max new tokens, for page-based pool admission. null: nothing to do.
          admit: ?*const fn (ptr: *anyopaque, slot: u32, max_new: u64) void = null,
@@ -248,7 +248,7 @@ index af6c5bcf..cacfa134 100644
          /// Prompt in pieces between rounds (kv/sched.zig): `begin`, `piece`s, `finish`. null: whole prompts.
          begin: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!Begun = null,
          piece: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void = null,
-@@ -132,6 +134,10 @@ pub const Target = struct {
+@@ -150,6 +152,10 @@ pub const Target = struct {
          if (t.vtable.admit) |f| f(t.ptr, slot, max_new);
      }
  
@@ -259,7 +259,7 @@ index af6c5bcf..cacfa134 100644
      /// Whether the target draws rows among their grammar's tokens (`first_mask`, Segment.masks).
      pub fn masks(t: Target) bool {
          return t.vtable.first_mask != null;
-@@ -199,7 +205,21 @@ pub const Target = struct {
+@@ -217,7 +223,21 @@ pub const Target = struct {
  pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
  
  /// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; for trees also candidates and pre-Markov base logits.
@@ -283,7 +283,7 @@ index af6c5bcf..cacfa134 100644
  pub const Pass = struct {
      ptr: *anyopaque,
 diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
-index 822bc624..3fa99ddc 100644
+index 83b4aba4..949bb62b 100644
 --- a/zig/src/families/deepseek_v41/draft/lanes.zig
 +++ b/zig/src/families/deepseek_v41/draft/lanes.zig
 @@ -35,6 +35,7 @@ pub const Options = struct {
@@ -310,9 +310,9 @@ index 822bc624..3fa99ddc 100644
          x.target.admit(slot, s.max_new);
 +        x.target.bindStream(slot, s);
          if (s.images.len > 0) try x.target.setImages(slot, s.images);
-         try x.target.firstMask(slot, try first_mask.take(x, st, s));
-         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
-@@ -225,7 +228,8 @@ pub const Lanes = struct {
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+@@ -227,7 +230,8 @@ pub const Lanes = struct {
              x.free.appendAssumeCapacity(slot);
              return e;
          };
@@ -322,15 +322,15 @@ index 822bc624..3fa99ddc 100644
          x.by_slot[slot] = st;
          errdefer {
              x.retired[slot] = true;
-@@ -236,6 +240,7 @@ pub const Lanes = struct {
+@@ -238,6 +242,7 @@ pub const Lanes = struct {
          x.pass.reset(slot);
          x.policy.depth.reset(slot);
          x.target.admit(slot, s.max_new);
 +        x.target.bindStream(slot, s);
          if (s.images.len > 0) try x.target.setImages(slot, s.images);
-         const b = try x.target.begin(slot, s.prompt());
-         try x.streams.put(x.gpa, s, st);
-@@ -469,7 +474,7 @@ pub const Lanes = struct {
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+@@ -473,7 +478,7 @@ pub const Lanes = struct {
              if (!dsparkRound(st, w)) continue;
              var acc: u32 = 0;
              while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == c[acc]) acc += 1;
@@ -339,7 +339,7 @@ index 822bc624..3fa99ddc 100644
              n += 1;
          }
          const asks = sp.launch(cands[0..n]);
-@@ -522,6 +527,7 @@ pub const Lanes = struct {
+@@ -526,6 +531,7 @@ pub const Lanes = struct {
          var n: usize = 0;
          for (requests) |r| {
              const st = try x.get(r.stream);
@@ -347,7 +347,7 @@ index 822bc624..3fa99ddc 100644
              const asks_now = r.depth > 0 and !wide;
              var at = st.len;
              if (r.rows) |path| {
-@@ -586,6 +592,7 @@ pub const Lanes = struct {
+@@ -590,6 +596,7 @@ pub const Lanes = struct {
                  x.pass.setWidth(common_w);
              }
              try x.pass.propose(asks[0..n], props);
@@ -355,7 +355,7 @@ index 822bc624..3fa99ddc 100644
          }
          // draft-end warm: the pending row and only effective drafted tokens (skipping FULL3 zero-conf padding).
          if (x.target.vtable.warm != null) {
-@@ -604,6 +611,7 @@ pub const Lanes = struct {
+@@ -608,6 +615,7 @@ pub const Lanes = struct {
              var eff_n = @min(d, b);
              while (eff_n > 1 and p.conf[eff_n - 1] == 0.0) eff_n -= 1;
              st.n = eff_n;
@@ -363,7 +363,7 @@ index 822bc624..3fa99ddc 100644
              @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
              for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
              if (p.margin) |mg| {
-@@ -631,7 +639,7 @@ pub const Lanes = struct {
+@@ -635,7 +643,7 @@ pub const Lanes = struct {
          const tokens = try gpa.alloc(u32, total);
          errdefer gpa.free(tokens);
          @memcpy(tokens[0..st.n], st.held[0..st.n]);
@@ -372,7 +372,7 @@ index 822bc624..3fa99ddc 100644
          const parents = try gpa.alloc(i32, total);
          for (parents[0..st.n], 0..) |*q, i| q.* = @as(i32, @intCast(i)) - 1;
          var at: usize = st.n;
-@@ -642,7 +650,7 @@ pub const Lanes = struct {
+@@ -646,7 +654,7 @@ pub const Lanes = struct {
              }
              at += len;
          }
@@ -482,7 +482,7 @@ index f2a21095..dbf9d80a 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 46046562..d386c891 100644
+index a77d1371..2a7d04fd 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -47,10 +47,10 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
@@ -493,8 +493,8 @@ index 46046562..d386c891 100644
 +        try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_METRICS_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 123, 74, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 123, 75, 45, 56 }, counts);
+-    try t.expectEqual([4]usize{ 124, 74, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 124, 75, 45, 56 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -920,7 +920,7 @@ index ed8a9682..1cae7535 100644
      drafter: ?Drafter = null,
      /// each block's traced streams (block.Options.trace) as SHA-256 hex by layer, for the last window
 diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
-index 3f75be5e..d7ff05be 100644
+index 14a5da87..5adb610a 100644
 --- a/zig/src/families/deepseek_v41/forward_follow.zig
 +++ b/zig/src/families/deepseek_v41/forward_follow.zig
 @@ -7,6 +7,27 @@ const ft = @import("forward_types.zig");
@@ -951,7 +951,7 @@ index 3f75be5e..d7ff05be 100644
  
  pub const op_window: i64 = 1;
  pub const op_greedy: i64 = 2;
-@@ -214,6 +235,7 @@ pub fn stop(f: *Forward) !void {
+@@ -215,6 +236,7 @@ pub fn stop(f: *Forward) !void {
  
  /// Ranks > 0: run the leader's operations in its order (collectives pair up) until `stop`.
  pub fn follow(f: *Forward) !void {
@@ -959,7 +959,7 @@ index 3f75be5e..d7ff05be 100644
      var buf: std.ArrayList(i64) = .empty;
      defer buf.deinit(f.gpa);
      var ids: std.ArrayList(u32) = .empty;
-@@ -224,16 +246,20 @@ pub fn follow(f: *Forward) !void {
+@@ -225,16 +247,20 @@ pub fn follow(f: *Forward) !void {
      var picks: std.ArrayList(u32) = .empty;
      defer picks.deinit(f.gpa);
      while (true) {
@@ -1348,10 +1348,10 @@ index 5307accb..23c45812 100644
      fn configureStall(ctx: *anyopaque, config: api.stall.Config) !void {
          const r = self(ctx);
 diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
-index ad900117..9ae6c38f 100644
+index cabd079c..789ad26e 100644
 --- a/zig/src/families/deepseek_v41/sessions_gpu.zig
 +++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
-@@ -499,6 +499,7 @@ pub const Sessions = struct {
+@@ -540,6 +540,7 @@ pub const Sessions = struct {
              return false;
          }
          try s.kx.dev.syncTables();
@@ -1360,24 +1360,24 @@ index ad900117..9ae6c38f 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
-index e1f758c4..10c12431 100644
+index 8ab00fd4..fbe498d5 100644
 --- a/zig/src/families/deepseek_v41/target.zig
 +++ b/zig/src/families/deepseek_v41/target.zig
-@@ -71,6 +71,8 @@ pub const GpuTarget = struct {
+@@ -72,6 +72,8 @@ pub const GpuTarget = struct {
      replay_runs: u64 = 0,
      /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
      slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
 +    /// The current stream per slot, only for CPU telemetry such as the actual restore interval.
 +    slot_streams: [16]?*lanes.Stream = @splat(null),
-     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
-     slot_vision: [16]?SlotVision = @splat(null),
- 
-@@ -87,7 +89,17 @@ pub const GpuTarget = struct {
+     /// Per-slot prompt cache key staged by `setKey` for the next prompt (borrowed until prefill starts).
+     slot_keys: [16][]const u32 = @splat(&.{}),
+     /// Per-slot cut hints staged by `setMarks` for the next prompt (borrowed until prefill returns; 0090).
+@@ -135,7 +137,17 @@ pub const GpuTarget = struct {
          return .{ .ptr = t, .vtable = &vtable };
      }
  
--    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
-+    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .bind_stream = bindStream };
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks, .bind_stream = bindStream };
 +
 +    fn bindStream(p: *anyopaque, slot: u32, stream: *lanes.Stream) void {
 +        const t = self_(p);
@@ -1391,17 +1391,26 @@ index e1f758c4..10c12431 100644
  
      fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
          const t = self_(p);
-@@ -218,6 +230,8 @@ pub const GpuTarget = struct {
-             break :blk m;
-         } else eff_ids.len;
-         const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
-+            t.setRestoring(slot, true);
-+            defer t.setRestoring(slot, false);
-             const probe = eff_ids[0..text_end];
-             const extra: u64 = @intCast(eff_ids.len - text_end);
-             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+@@ -290,6 +302,8 @@ pub const GpuTarget = struct {
+         defer t.f.gpa.free(spans);
+         const can_sess = t.sessions != null and (!text_fallback or text_end >= ced.session_min);
+         const at: usize = if (can_sess) blk: {
++        t.setRestoring(slot, true);
++        defer t.setRestoring(slot, false);
+             const probe: []const u32 = if (sess_key) |k| k else if (text_fallback) eff_ids[0..text_end] else eff_ids;
+             const extra: u64 = if (text_fallback) @intCast(eff_ids.len - text_end) else 0;
+             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, spans, (max_new orelse 0) + extra);
+@@ -422,6 +436,8 @@ pub const GpuTarget = struct {
+         media.* = .{ .images = imgs, .plan = try vp.Plan.init(t.f.gpa, ids, imgs, request_key, .{ .sessions = t.sessions != null }) };
+         errdefer t.clearMedia(slot);
+         const ss = t.sessions orelse return .{};
++        t.setRestoring(slot, true);
++        defer t.setRestoring(slot, false);
+         // an image's rows commit as its picture's key words on every rank (the admission carries them to the followers);
+         // no key: the committed ids are the key, and an image prompt resumes and keeps only its text before the image
+         try ss.setKey(media.plan.key);
 diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
-index fe67c87f..664ede06 100644
+index 4151d039..02080ab6 100644
 --- a/zig/src/families/deepseek_v41/vision_sidecar.zig
 +++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
 @@ -3,8 +3,10 @@ const std = @import("std");
@@ -1440,7 +1449,7 @@ index fe67c87f..664ede06 100644
          const res = try self.rpc(a, req);
          const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
          if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
-@@ -224,6 +237,15 @@ pub const Sidecar = struct {
+@@ -225,6 +238,15 @@ pub const Sidecar = struct {
          };
      }
  
@@ -1457,7 +1466,7 @@ index fe67c87f..664ede06 100644
          return switch (err) {
              error.VisionConnect => "vision encoder sidecar is unreachable (TF_DSV41_VISION_ADDR)",
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 64e91438..a9c77b8e 100644
+index 4ce27447..19ac0f19 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -3,6 +3,9 @@ const std = @import("std");

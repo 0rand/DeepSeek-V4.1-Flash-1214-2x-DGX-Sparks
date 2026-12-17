@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-16 (v1.4.2)
+
+- **Content-keyed image prompt caching & image-aware prefill pieces (`0088`, `0090`–`0093`, #189, #214, fixes #190, #168, #177):**
+  - `0088`: Content-keys image rows in the session store so multi-turn agent conversations with early screenshots reuse the prompt cache *past* images instead of re-prefilling from the first image.
+  - `0090`–`0092`: Adds opt-in multi-mark session snapshots (`SESSION_MARKS=1`, default `0`) for system-prefix and long-prompt rewind reuse, and unifies `sched_host.lookFn` + `target.begin` through `kv.vision_pieces.Plan` so resuming cached prompts with images under `PREFILL_PIECES=1` never desyncs into `error.NotAChain`.
+  - `0093`: Hardening from Codex review — accepts bounded virtual image IDs on NVMe session restore (`session_codec.zig`), bumps TP session protocol identity `5 → 6` for the new `op_sess_admit` key payload, excludes image-reading segments from batched `pieces()`/`replays()` independently of `IMAGES_MODE`, includes `images`/`image_bias` in persistent `session_identity`, clears borrowed `slot_images` on `clearMedia()`, rejects malformed sidecar hashes instead of collapsing to `0`, and preserves `0077`'s `decode_rows=512` default.
+- **Smoothness benchmark (`tools/smoothness.py`, #219 + M6):** Uses `client.MODEL` default (honoring `SERVED_NAME` / `DERISKED=1`), supports `--suite all`, and reads SSE lines via `resp.readline()` so HTTP/1.1 chunked responses decode cleanly.
+
 ## 2026-12-16 (v1.4.1)
 
 - **Multi-stream CUDA data races (`0079`, #217, fixes #216, #173, #210):** Awaits deferred mHC coefficients before `ced_stash` in `Seg.encoderEnd` (`TensorFold#9460`) and gives `0005` `PlainBlas` per-stream cuBLASLt workspaces instead of sharing one 8 MiB workspace across `b.stream` and `main`, fixing `<｜begin▁of▁sentence｜>` token-0 loops, cache poisoning, and cluster hangs under concurrent load.
