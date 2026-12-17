@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-18 (v1.4.5)
+
+- **Patch `0107`** (PR [#247](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/247)): Reuse an earlier shared system boundary in `kv/marks.zig` when a short user turn places the prompt end mark within `Rules.gap` (default 512 rows) of the last system mark.
+- **Patch `0108`** (PR [#246](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/246), hardened): Withhold a bare DSML tool-call opener cut at `finish_reason=length` in non-streamed chat replies (`chat_generation.zig`), and switch `reply_text.zig::payloadOf` to `pyLstrip` so whole-reply and SSE streaming match on Unicode whitespace (`\u00a0`, `\u3000`, `\x0b`).
+- **Patch `0109`** (PR [#251](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/251), hardened): Raise CUDA index top-k `MAXEPT` from `31` (`126,976` keys) to `45` (`184,320` keys — selected odd-rounded CUDA dispatch ceiling, `92,160 B` dynamic + `3,232 B` static shared memory) and update `dsv41_pending_2.zig` launch contracts and `rows_test.zig` production boundary coverage.
+- **Patch `0110`** (PR [#252](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/252), hardened): Add PTX L2 eviction hints (`evict_first` for streaming EXL3 weights, coherent `evict_last` for reused activations) across `dense3.cu`, `linear.cu`, `x3ld.cu`, `x3seg.cu`, and `cp_async.cuh`, switching `x3ld.cu::ldg_pair` to coherent `ld_evict_last32` with `"memory"` clobber for PDL safety.
+- **`tools/anthropiccheck.py`** (PR [#253](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/253), hardened): Forward `Authorization: Bearer` on the raw chunked-body test request via a scheme-safe `post_chunked()` helper (`HTTPConnection`/`HTTPSConnection` via `urllib.parse.urlsplit`, IPv6- and path-safe, never downgrading HTTPS to plaintext HTTP), with unit tests in `tools/test_anthropiccheck.py`.
+
 ## 2026-12-18 (v1.4.4)
 
 - **Vision gallery checker (`tools/vision_order.py`):** Frame each centered `224×160` solid color swatch on a neutral `#808080` gray surround with a 4 px `#282828` border (still unmarked, text-free, pure stdlib PNG) so zero-spatial-gradient flat cards no longer collapse in ViT LayerNorm; verified `22/22` live pass (`single: 6/6`, `mixed: 8/8`, `similar: 8/8`, `repeated_first: 0`).
