@@ -6,3 +6,7 @@ opt-loop/
 handoff_v*.md
 docs/
 runs/
+
+# local benchmark database, never a repo artifact
+data/
+*.sqlite
