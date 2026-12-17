@@ -14,6 +14,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
+# POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
@@ -25,6 +26,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).

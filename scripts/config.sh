@@ -95,6 +95,9 @@ PARALLEL="${PARALLEL:-4}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
+# 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
+THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
+THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
@@ -112,12 +115,16 @@ IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
+# Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
+SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}}"
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
+# 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
+PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -146,7 +153,6 @@ DRAFT_ALPHA="${DRAFT_ALPHA:-}"
 DRAFT_BETA="${DRAFT_BETA:-}"
 DRAFT_TOPP="${DRAFT_TOPP:-}"
 PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
-EXACT_MC="${EXACT_MC:-}"
 PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
 OWN_PREFILL="${OWN_PREFILL:-1}"
@@ -207,6 +213,7 @@ COPY_DRAFTER="${COPY_DRAFTER:-1}"
 COPY_FIRST="${COPY_FIRST:-1}"
 LOOKUP="${LOOKUP:-1}"
 LOOKUP_MIN="${LOOKUP_MIN:-4}"
+LOOKUP_MAX_ROWS="${LOOKUP_MAX_ROWS:-${TF_DSV41_MAX_ROWS:-}}"
 PREDICTION="${PREDICTION:-1}"
 PREDICTION_MAX="${PREDICTION_MAX:-65536}"
 VISION="${VISION:-1}"
@@ -231,6 +238,8 @@ SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
+# Optional reserve for memory that grows once after startup (graphs, host programs, Engram cache, held sessions). Unset: engine default (0).
+POST_BOOT_GIB="${POST_BOOT_GIB:-${TF_DSV41_POST_BOOT_GIB:-}}"
 PLAN_TIMEOUT="${PLAN_TIMEOUT:-1800}"
 STALL_EXIT_S="${STALL_EXIT_S:-300}"
 
@@ -270,6 +279,15 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 
 # See serve_knobs.prefillRows. Validate before a restart can stop either rank.
 # Keep stop.sh usable even if a value in local.sh needs correcting.
+# Validate optional finite non-negative GiB values before a restart can stop either rank.
+check_nonneg_finite_gib() {
+  local name=$1 val=$2 max=${3:-17179869183}
+  [[ -z "$val" ]] && return 0
+  [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "$name must be a non-negative number, not $val"
+  awk -v v="$val" -v m="$max" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0 && v <= m) }' \
+    || die "$name must be a finite number from 0 to $max, not $val"
+}
+
 check_prefill_rows() {
   [[ -n "$PREFILL_ROWS" ]] || return 0
   if [[ "$PF_4K" == 1 ]]; then
@@ -377,6 +395,9 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
+  [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
+  [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
+  [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
   [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
   [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
   [[ -z "$PROGRAMS_MAX" ]] || _out+=("TF_DSV41_PROGRAMS_MAX=$PROGRAMS_MAX")
@@ -447,9 +468,9 @@ dsv41_engine_env() {
   [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
   [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
   [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
-  [[ -z "$EXACT_MC" ]] || _out+=("TF_DSV41_EXACT_MC=$EXACT_MC")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
+  [[ -z "$LOOKUP_MAX_ROWS" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
   [[ -z "${DRAFT_SKIP:-}" ]] || _out+=("TF_DSV41_DRAFT_SKIP=$DRAFT_SKIP")
   [[ -z "${CODE_ACCEPT:-}" ]] || _out+=("TF_DSV41_CODE_ACCEPT=$CODE_ACCEPT")
   [[ -z "${TF_DSV41_PROFILE:-}" ]] || _out+=("TF_DSV41_PROFILE=$TF_DSV41_PROFILE")

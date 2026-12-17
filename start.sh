@@ -27,6 +27,13 @@ done
 # Check decimal length first. Bash arithmetic wraps values larger than a machine integer.
 (( ${#CONTEXT} <= 7 && CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( ${#PARALLEL} <= 2 && PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
+[[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
+[[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
+check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
+check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
+for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
+  [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
+done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
 [[ "$SPARK_ATTIC" =~ ^(auto|0|1)$ ]] || die "SPARK_ATTIC must be auto, 0, or 1, not $SPARK_ATTIC"
 [[ "$SPARK_ATTIC_MIB" == auto || ( "$SPARK_ATTIC_MIB" =~ ^[1-9][0-9]*$ && $(( SPARK_ATTIC_MIB % 2 )) -eq 0 ) ]] || \
@@ -43,6 +50,8 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$THINKING" != 0 ]] || SERVE+=(--no-thinking)
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+[[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
+[[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 [[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")

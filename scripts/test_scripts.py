@@ -561,5 +561,94 @@ class PreparedState(ScriptTest):
                 self.assertChanges({var: value})
 
 
+
+class ResidentLimit(ScriptTest):
+    """SESSION_RESIDENT_GIB forwards when set and validates finite non-negative range before restart."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}" | grep RESIDENT_GIB || true', extra)
+        self.assertEqual(code, 0, out)
+        return out.split()
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_and_precedence(self):
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0.5"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0.5"])
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2"}), ["TF_DSV41_SESSION_RESIDENT_GIB=2"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2", "SESSION_RESIDENT_GIB": "1"}),
+                         ["TF_DSV41_SESSION_RESIDENT_GIB=1"])
+
+    def test_invalid_values_fail_before_restart(self):
+        for bad in ("-1", "NaN", "abc", "9" * 400, "17179869184"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "SESSION_RESIDENT_GIB": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SESSION_RESIDENT_GIB must be", out)
+
+
+class LookupRows(ScriptTest):
+    """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
+
+    def test_optional_limit_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"LOOKUP_MAX_ROWS": ""}, []),
+            ({"TF_DSV41_MAX_ROWS": "16"}, ["TF_DSV41_MAX_ROWS=16"]),
+            ({"TF_DSV41_MAX_ROWS": "16", "LOOKUP_MAX_ROWS": "3"}, ["TF_DSV41_MAX_ROWS=3"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_MAX_ROWS=")], want)
+
+    def test_bounds_before_restart(self):
+        for bad in ("0", "1", "17", "-2", "abc", "99999999999999999999"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "LOOKUP_MAX_ROWS": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("LOOKUP_MAX_ROWS must be an integer from 2 to 16", out)
+
+
+class OldestPrefill(ScriptTest):
+    """PREFILL_OLDEST_PCT forwards TF_DSV41_PREFILL_OLDEST_PCT and validates 0..100."""
+
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_OLDEST_PCT": ""}, []),
+            ({"PREFILL_OLDEST_PCT": "0"}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100"}, ["TF_DSV41_PREFILL_OLDEST_PCT=100"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100", "PREFILL_OLDEST_PCT": "25"}, ["TF_DSV41_PREFILL_OLDEST_PCT=25"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_OLDEST_PCT=")], want)
+
+    def test_invalid_share_fails_before_restart(self):
+        for bad in ("-1", "101", "25.5", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_OLDEST_PCT": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_OLDEST_PCT must be", out)
+
+
+class EffortBudgets(StartRestart):
+    """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
+
+    def test_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0",
+                                                   "THINKING_BUDGET_LOW": "1024", "THINKING_BUDGET_MEDIUM": "4096"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--thinking-budget-low 1024", out)
+        self.assertIn("--thinking-budget-medium 4096", out)
+        for bad in ("-1", "4294967296", "abc"):
+            code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "THINKING_BUDGET_LOW": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("THINKING_BUDGET_LOW must be", out)
+
+
 if __name__ == "__main__":
     unittest.main()
