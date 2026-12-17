@@ -186,10 +186,10 @@ SAMPLED_CAL="${SAMPLED_CAL:-1}"
 SAMP_BATCH="${SAMP_BATCH:-1}"
 DRAFT_BATCH_PROJ="${DRAFT_BATCH_PROJ:-1}"
 if [[ -z "${DRAFT_CHAIN+x}" ]]; then
-  if (( PARALLEL <= 1 )); then DRAFT_CHAIN=0; else DRAFT_CHAIN=1; fi
+  if [[ "$PARALLEL" == 1 ]]; then DRAFT_CHAIN=0; else DRAFT_CHAIN=1; fi
 fi
 if [[ -z "${DRAFT_CHAIN_CUDA+x}" ]]; then
-  if (( PARALLEL <= 1 )); then DRAFT_CHAIN_CUDA=0; else DRAFT_CHAIN_CUDA=1; fi
+  if [[ "$PARALLEL" == 1 ]]; then DRAFT_CHAIN_CUDA=0; else DRAFT_CHAIN_CUDA=1; fi
 fi
 MARGIN_CAL="${MARGIN_CAL:-1}"
 NUCLEUS="${NUCLEUS:-64}"
