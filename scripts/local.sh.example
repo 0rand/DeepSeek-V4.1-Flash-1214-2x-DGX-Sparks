@@ -16,6 +16,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SERVE_DIP_GIB=2.0
 # MEMGUARD_GIB=2.0
 
+# Optional prompt segment size in rows. Leave unset for the engine default.
+# Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
+# Changing this can require new Triton kernels. Let ./start.sh restart prepare
+# and sync them on both nodes. Do not skip preparation with PREPARE=0.
+# PREFILL_ROWS=1024
+
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1

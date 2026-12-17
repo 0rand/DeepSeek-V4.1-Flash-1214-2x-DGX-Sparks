@@ -150,6 +150,7 @@ PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
 OWN_PREFILL="${OWN_PREFILL:-1}"
 PREFILL_MODE="${PREFILL_MODE:-replay}"
+PREFILL_ROWS="${PREFILL_ROWS:-}"
 PF_DENSE="${PF_DENSE:-fused}"
 GM_V2="${GM_V2:-1}"
 GM_V3="${GM_V3:-1}"
@@ -265,6 +266,18 @@ MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
 MEMGUARD_GIB="${MEMGUARD_GIB:-2.0}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+
+# See serve_knobs.prefillRows. Validate before a restart can stop either rank.
+# Keep stop.sh usable even if a value in local.sh needs correcting.
+check_prefill_rows() {
+  [[ -n "$PREFILL_ROWS" ]] || return 0
+  if [[ "$PF_4K" == 1 ]]; then
+    [[ "$PREFILL_ROWS" == 4096 ]] || die "PF_4K=1 requires PREFILL_ROWS unset or 4096"
+  elif ! [[ "$PREFILL_ROWS" =~ ^[1-9][0-9]{1,3}$ ]] || \
+       (( PREFILL_ROWS < 32 || PREFILL_ROWS > 2048 || PREFILL_ROWS % 16 != 0 )); then
+    die "PREFILL_ROWS must be a multiple of 16 from 32 to 2048 (4096 with PF_4K=1)"
+  fi
+}
 
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
@@ -389,6 +402,7 @@ dsv41_engine_env() {
   )
   [[ -z "$EXPERT_TOPP" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
   [[ -z "$DRAFT_TEMP_SCALE" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
+  [[ -z "$PREFILL_ROWS" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
   [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
@@ -516,6 +530,12 @@ prepared_state() {
      "parallel=$PARALLEL"
      "drafts=$DRAFTS"
      "w=$(worker_host 1)")
+  # Segment size changes AOT ring variants. Keep the stock marker byte-for-byte.
+  if [[ "$PF_4K" == 1 ]]; then
+    f+=("prefill_rows=4096")
+  elif [[ -n "$PREFILL_ROWS" ]]; then
+    f+=("prefill_rows=$PREFILL_ROWS")
+  fi
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)
 }
 write_prepared_marker() {
