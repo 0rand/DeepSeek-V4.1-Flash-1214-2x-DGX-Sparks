@@ -2,7 +2,8 @@
 # Serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) on two DGX Sparks with upstream TensorFold (ashhart/TensorFold):
 #   - Rank 0 (this Spark): tensorfold-dsv41 serve /model ... (OpenAI/Anthropic API on PORT)
 #   - Rank 1 (WORKER):     tf-dsv41 follow /model /assets
-# Usage: ./start.sh [restart] [extra tensorfold-dsv41 serve args]
+# Usage: ./start.sh [restart|vision] [extra tensorfold-dsv41 serve args]
+#   ./start.sh vision         # restart just the configured sidecar while rank 0 is running
 #   DRY_RUN=1 ./start.sh       # print both docker commands without starting anything
 #   FOREGROUND=1 ./start.sh    # stay attached to rank 0 logs (for systemd)
 #   PREPARE=0 ./start.sh       # skip automatic scripts/prepare.sh check
@@ -15,11 +16,159 @@ usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' 
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-2400}"
 MODE=start
 case "${1:-}" in
-  restart) MODE=restart; shift ;;
+  restart|vision) MODE=$1; shift ;;
   help|-h|--help) usage; exit 0 ;;
 esac
 
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
+[[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
+[[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
+
+running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+
+vision_args=()
+vision_preflight() {
+  local v host part
+  vision_args=(-e VISION_PRELOAD=1)
+  [[ "$VISION" == 1 ]] || return 0
+  [[ "$VISION_ON_WORKER" =~ ^[01]$ ]] || die "VISION_ON_WORKER must be 0 or 1"
+  [[ "$VISION_WARMUP" =~ ^[01]$ ]] || die "VISION_WARMUP must be 0 or 1"
+  [[ "$VISION_MALLOC_TUNING" =~ ^[01]$ ]] || die "VISION_MALLOC_TUNING must be 0 or 1"
+  [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
+    die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+  [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
+  for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
+    [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
+  done
+  (( VISION_PORT <= 65535 )) || die "VISION_PORT must be in 1..65535"
+  (( VISION_MAX_IMAGES <= 100 )) || die "VISION_MAX_IMAGES must be in 1..100"
+  (( VISION_MAX_ROWS >= 1024 && VISION_MAX_ROWS <= 110000 )) || die "VISION_MAX_ROWS must be in 1024..110000"
+  [[ -r tools/vision/vision_encoder.py ]] || die "missing tools/vision/vision_encoder.py"
+  [[ "$VISION_WARMUP" != 1 ]] || vision_args+=(-e VISION_WARMUP=1)
+  [[ "$VISION_MALLOC_TUNING" != 1 ]] || vision_args+=(-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=131072 -e MALLOC_TRIM_THRESHOLD_=131072)
+  if [[ "$VISION_ON_WORKER" == 1 ]]; then
+    if [[ -n "$VISION_ADDR" ]]; then
+      VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
+    else
+      VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
+      [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
+      VISION_ADDR="$VISION_BIND:$VISION_PORT"
+    fi
+  else
+    VISION_BIND="${VISION_HOST:-127.0.0.1}"
+    VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
+  fi
+  [[ "${VISION_ADDR##*:}" == "$VISION_PORT" ]] || die "VISION_ADDR must use VISION_PORT"
+  for host in "$VISION_BIND" "${VISION_ADDR%:*}"; do
+    if [[ "$host" == localhost ]]; then
+      [[ "$VISION_ON_WORKER" == 0 ]] || die "VISION_ON_WORKER=1 cannot use loopback address $host"
+      continue
+    fi
+    [[ "$host" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || die "vision requires a valid IPv4 address (no leading zeros): $host"
+    for part in ${host//./ }; do (( 10#$part <= 255 )) || die "invalid vision IPv4 address: $host"; done
+    if [[ "$VISION_ON_WORKER" == 1 && "$host" == 127.* ]]; then
+      die "VISION_ON_WORKER=1 cannot use loopback address $host"
+    fi
+  done
+}
+
+# start.lock stays held throughout foreground serving. Serialize sidecar replacements separately.
+vision_lock() {
+  (( DRY )) && return 0
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/vision.lock"
+  flock -n 9 || die "another vision launch is in progress"
+}
+
+start_vision() {
+  [[ "${VISION:-1}" == 1 ]] || return 0
+  if [[ "$VISION_MALLOC_TUNING" == 1 ]]; then
+    log "Vision sidecar glibc settings: MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072"
+  fi
+  if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
+    if (( DRY )); then
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+    else
+      # Stage files on the worker BEFORE stopping any live sidecar so transfer failures keep it up.
+      worker 1 "rm -rf \$HOME/.cache/dsv41-tensorfold/vision.staging && mkdir -p \$HOME/.cache/dsv41-tensorfold/vision.staging" \
+        || die "could not prepare vision staging dir on $(worker_host 1)"
+      tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision.staging -xf -" \
+        || die "could not copy vision files to $(worker_host 1)"
+      worker 1 "rm -rf \$HOME/.cache/dsv41-tensorfold/vision && mv \$HOME/.cache/dsv41-tensorfold/vision.staging \$HOME/.cache/dsv41-tensorfold/vision" \
+        || die "could not activate staged vision files on $(worker_host 1)"
+      [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+      worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
+      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      local wcmd
+      wcmd="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
+      local a
+      for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
+      wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
+      wcmd+=" --entrypoint python3 $(printf '%q' "$IMAGE") /vision/vision_encoder.py"
+      wcmd+=" --model /model --host $(printf '%q' "$VISION_BIND") --port $(printf '%q' "$VISION_PORT")"
+      wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
+      wcmd+=" --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
+      worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
+      for _ in $(seq 1 "$VISION_WAIT"); do
+        worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
+        sleep 1
+      done
+      worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" \
+        || die "vision sidecar failed to listen on $(worker_host 1) $VISION_BIND:$VISION_PORT (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
+    fi
+  else
+    if (( DRY )); then
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+    else
+      docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+      [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
+      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
+        "${vision_args[@]}" \
+        -v "$MODEL_DIR:/model:ro" \
+        -v "$PWD/tools/vision:/vision:ro" \
+        --entrypoint python3 \
+        "$IMAGE" /vision/vision_encoder.py \
+          --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
+          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
+          --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
+      for _ in $(seq 1 "$VISION_WAIT"); do
+        ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
+        sleep 1
+      done
+      ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on $VISION_BIND:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
+    fi
+  fi
+}
+
+if [[ "$MODE" == vision ]]; then
+  (( $# == 0 )) || die "usage: ./start.sh vision"
+  [[ "$VISION" == 1 ]] || die "vision is disabled (VISION=0)"
+  if [[ "$VISION_ON_WORKER" == 1 ]]; then
+    check_workers
+    need_worker 1
+    [[ -n "$VISION_ADDR" ]] || detect_links
+  fi
+  vision_preflight
+  vision_lock
+  if (( ! DRY )); then
+    running_here || die "rank 0 must be running before restarting vision"
+    r0_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
+    dial=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_ADDR=//p')
+    [[ "$dial" == "$VISION_ADDR" ]] || die "rank 0 has a different vision endpoint or vision is off. Run ./start.sh restart"
+    r0_imgs=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_MAX_IMAGES=//p')
+    r0_rows=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_MAX_ROWS=//p')
+    [[ -z "$r0_imgs" || "$r0_imgs" == "$VISION_MAX_IMAGES" ]] || die "rank 0 has VISION_MAX_IMAGES=$r0_imgs (requested $VISION_MAX_IMAGES). Run ./start.sh restart"
+    [[ -z "$r0_rows" || "$r0_rows" == "$VISION_MAX_ROWS" ]] || die "rank 0 has VISION_MAX_ROWS=$r0_rows (requested $VISION_MAX_ROWS). Run ./start.sh restart"
+    if [[ "$VISION_ON_WORKER" == 1 ]]; then
+      worker 1 "docker image inspect $(printf '%q' "$IMAGE") >/dev/null" || die "image $IMAGE missing on worker"
+    else
+      docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE missing"
+    fi
+  fi
+  start_vision
+  exit 0
+fi
 check_prefill_rows
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
@@ -76,7 +225,6 @@ flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 URL="http://$API_HOST:$PORT"
-running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
@@ -88,6 +236,11 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi
+
+# Both preparation and an ordinary restart can stop the running ranks.
+detect_links
+vision_preflight
+vision_lock
 
 # ---------------------------------------------------------------- 1. setup
 step 1 "Setup: image, mul1 weights, packed Engram shards, and Triton AOT assets"
@@ -115,7 +268,6 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE 
 
 # ---------------------------------------------------------------- 2. checks
 step 2 "Checks: link, previous server, port, memory"
-detect_links
 log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
 for r in 0 1; do
   log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
@@ -164,19 +316,6 @@ foreground() {
   worker 1 "docker stop -t ${STOP_TIMEOUT:-30} '$CONTAINER_NAME'" >/dev/null 2>&1 || true
   exit "$code"
 }
-
-if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
-  if [[ -n "$VISION_ADDR" ]]; then
-    VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
-  else
-    VISION_BIND="${VISION_HOST:-${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}}"
-    [[ -n "$VISION_BIND" ]] || die "VISION_ON_WORKER=1 requires FABRIC_PEER or a detected CX7 worker IP (or set VISION_ADDR)"
-    VISION_ADDR="$VISION_BIND:$VISION_PORT"
-  fi
-else
-  VISION_BIND="${VISION_HOST:-127.0.0.1}"
-  VISION_ADDR="${VISION_ADDR:-$VISION_BIND:$VISION_PORT}"
-fi
 
 dsv41_engine_env ENGINE_ENV
 MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
@@ -322,54 +461,7 @@ fi
 
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
-if [[ "${VISION:-1}" == 1 ]]; then
-  if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
-    if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
-    else
-      docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
-      worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; mkdir -p \$HOME/.cache/dsv41-tensorfold/vision"
-      tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision -xf -"
-      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
-      worker 1 "docker run -d --name '$VISION_CONTAINER' --init --gpus all --network host --memory=6g \
-        -e VISION_PRELOAD=1 \
-        -v '$WORKER_MODEL_DIR:/model:ro' \
-        -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\" \
-        --entrypoint python3 \
-        '$IMAGE' /vision/vision_encoder.py \
-          --model /model --host '$VISION_BIND' --port '$VISION_PORT' \
-          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' >/dev/null" \
-        || die "could not start vision sidecar on $(worker_host 1)"
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
-        sleep 1
-      done
-      worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" \
-        || die "vision sidecar failed to listen on $(worker_host 1) $VISION_BIND:$VISION_PORT (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
-    fi
-  else
-    if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
-    else
-      docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
-      worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" 2>/dev/null || true
-      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
-      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
-        -e VISION_PRELOAD=1 \
-        -v "$MODEL_DIR:/model:ro" \
-        -v "$PWD/tools/vision:/vision:ro" \
-        --entrypoint python3 \
-        "$IMAGE" /vision/vision_encoder.py \
-          --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
-          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
-        sleep 1
-      done
-      ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on $VISION_BIND:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
-    fi
-  fi
-fi
+start_vision
 
 ATTIC_VOL_R1=""
 ATTIC_ENV_R1=()

@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SCRIPTS_DIR") or Path(__file__).resolve().parent.parent)
-COPY = ["stop.sh", "start.sh", "scripts", "zig"]
+COPY = ["stop.sh", "start.sh", "scripts", "zig", "tools"]
 
 
 def find_bash():
@@ -398,6 +398,42 @@ detect_links() {
         self.assertIn("could not stop rank 1", out)
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
+
+    def test_bad_vision_setting_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for extra, msg in [
+            ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
+            ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
+    def test_vision_restart_needs_rank_0_with_the_same_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)   # running, but started without this vision endpoint
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("different vision endpoint", out)
+        self.assertEqual(self.launched(), [], out)
+
+    def test_vision_dry_run_names_the_worker_placement(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
+            "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
+        self.assertIn("cache_mib=256", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:

@@ -33,6 +33,9 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
 # VISION_ON_WORKER=0
+# VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
+# VISION_MALLOC_TUNING=0         # 1 passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
+# VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
