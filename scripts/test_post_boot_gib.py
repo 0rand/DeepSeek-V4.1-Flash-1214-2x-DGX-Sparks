@@ -28,7 +28,7 @@ class PostBootGibTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "scripts").mkdir()
             shutil.copy(ROOT / "scripts/config.sh", Path(d) / "scripts/config.sh")
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, **(extra_env or {})}
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "IMAGE": "test", **(extra_env or {})}
             script = f"set -euo pipefail\nsource ./scripts/config.sh\n{snippet}\n"
             return subprocess.run([BASH, "-c", script], cwd=d, env=env, text=True, capture_output=True)
 
@@ -38,9 +38,17 @@ class PostBootGibTest(unittest.TestCase):
         return [line for line in r.stdout.splitlines() if line.startswith("TF_DSV41_POST_BOOT_GIB=")]
 
     def validate(self, extra_env=None):
-        source = (ROOT / "start.sh").read_text()
-        checks = source[source.index("DRY=0"):source.index("\nnccl_extra_collect")]
-        return self.run_config(extra_env, checks)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "scripts").mkdir()
+            shutil.copy(ROOT / "start.sh", root / "start.sh")
+            for name in ("config.sh", "nodes.sh", "banner.sh", "memavail.sh"):
+                shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
+            with (root / "scripts" / "nodes.sh").open("a") as f:
+                f.write('\nnccl_extra_collect() { exit 0; }\n')
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "IMAGE": "test",
+                   "VISION": "0", "SPARK_ATTIC": "0", **(extra_env or {})}
+            return subprocess.run([BASH, "start.sh", "restart"], cwd=d, env=env, text=True, capture_output=True)
 
     def test_unset_by_default(self):
         self.assertEqual(self.forwarded(), [])
@@ -59,7 +67,8 @@ class PostBootGibTest(unittest.TestCase):
             with self.subTest(ok=ok):
                 r = self.validate(ok)
                 self.assertEqual(r.returncode, 0, r.stderr)
-        for bad in ({"POST_BOOT_GIB": "-1"}, {"POST_BOOT_GIB": "abc"}, {"POST_BOOT_GIB": "1.5GiB"}, {"TF_DSV41_POST_BOOT_GIB": "NaN"}, {"POST_BOOT_GIB": "9" * 400}, {"POST_BOOT_GIB": "17179869184"}):
+        for bad in ({"POST_BOOT_GIB": "-1"}, {"POST_BOOT_GIB": "abc"}, {"POST_BOOT_GIB": "1.5GiB"},
+                    {"TF_DSV41_POST_BOOT_GIB": "NaN"}, {"POST_BOOT_GIB": "9" * 400}, {"POST_BOOT_GIB": "17179869184"}):
             with self.subTest(bad=bad):
                 r = self.validate(bad)
                 self.assertNotEqual(r.returncode, 0)
