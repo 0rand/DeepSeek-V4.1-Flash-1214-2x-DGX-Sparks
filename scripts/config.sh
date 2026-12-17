@@ -95,6 +95,7 @@ PARALLEL="${PARALLEL:-4}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
+LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
