@@ -25,14 +25,14 @@ Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two
 
 Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2, `EXPERT_TOPP=0.85`, DSpark drafts on, strictly 100% unbiased sampling):
 
-### Decode — SparkDash Prose (`temp 0.7`, thinking on, `top_k 20`)
+### Decode — SparkDash Prose (`temp 1.0`, thinking on, `top_k 20`)
 
 | Concurrency | Aggregate (tok/s) | Per-Stream (tok/s) | TTFT |
 | --- | ---: | ---: | ---: |
-| **×1** | **64.5** | **64.5** | `270 ms` |
-| **×2** | **91.8** | **47.6** | `423 ms` |
-| **×3** | **102.7** | **37.5** | `562 ms` |
-| **×4** | **117.9** | **31.4** | `684 ms` |
+| **×1** | **63.7** | **63.7** | `265 ms` |
+| **×2** | **95.6** | **49.6** | `662 ms` |
+| **×3** | **112.8** | **39.4** | `579 ms` |
+| **×4** | **130.5** | **34.7** | `558 ms` |
 
 ### Prefill — SparkDash (2K → 256K)
 
@@ -51,7 +51,7 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 
 | Benchmark | Result | Notes |
 | --- | ---: | --- |
-| **Prose `T=1.0` (`top_p=1.0 / 0.95`, C=1..4)** | **60.4 / 82.9 / 98.9 / 112.6 tok/s** | up to **65.5 tok/s** C=1, **115.1 tok/s** C=4 |
+| **Prose `T=1.0` (`top_k=20`, C=1..4)** | **63.7 / 95.6 / 112.8 / 130.5 tok/s** | `63.7 / 49.6 / 39.4 / 34.7 tok/s` per stream (thinking on) |
 | **Code `T=1.0 / T=0.7` (`top_p=0.95`, C=1)** | **86–93 tok/s** | up to **99.0 tok/s** peak |
 | **OpenAI `prediction` Copy-Drafting (`T=0`, C=1)** | **196.4 tok/s** | **2.07×** speedup vs `95.0 tok/s` off (0 diffs; `COPY_DRAFTER=1`, `COPY_FIRST=1`, `PREDICTION=1`) |
 | **`tools/bench.py` Decode C=1 / Multi C=4 (`T=0`)** | **55.9 / 119.3 tok/s** | **124.7 tok/s** peak C=4 |
