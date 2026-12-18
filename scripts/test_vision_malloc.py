@@ -76,7 +76,7 @@ class VisionMalloc(unittest.TestCase):
                     self.assertEqual(vision[0], host)
                     self.assertIn("/vision/vision_encoder.py", vision)
                     settings = [vision[i + 1] for i, s in enumerate(vision) if s == "-e"]
-                    self.assertEqual(settings, ["VISION_PRELOAD=1"] + (TUNING if setting == "1" else []))
+                    self.assertEqual(settings, ["VISION_PRELOAD=1"] + (TUNING if setting != "0" else []))
                     self.assertFalse(any("MALLOC_" in s for cmd in ranks for s in cmd))
 
     def test_text_only(self):
@@ -97,6 +97,13 @@ class VisionMalloc(unittest.TestCase):
         self.assertEqual(calls, [])
         for pair in TUNING:
             self.assertIn(pair, p.stdout + p.stderr)
+
+    def test_dry_run_disables_tuning_when_zero(self):
+        p, calls = self.launch(local="VISION_MALLOC_TUNING=0\n", DRY_RUN="1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(calls, [])
+        for pair in TUNING:
+            self.assertNotIn(pair, p.stdout + p.stderr)
 
 
 if __name__ == "__main__":

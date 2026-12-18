@@ -36,6 +36,8 @@ vision_preflight() {
   [[ "$VISION_MALLOC_TUNING" =~ ^[01]$ ]] || die "VISION_MALLOC_TUNING must be 0 or 1"
   [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
     die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+  [[ "$VISION_IDLE_UNLOAD_S" =~ ^(0|[1-9][0-9]{0,5})$ ]] || \
+    die "VISION_IDLE_UNLOAD_S must be an integer from 0 to 999999, not $VISION_IDLE_UNLOAD_S"
   [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
   for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
     [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
@@ -105,7 +107,7 @@ start_vision() {
   fi
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
     else
       # Stage files on the worker BEFORE stopping any live sidecar so transfer failures keep it up.
       worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" && mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging"' \
@@ -116,7 +118,7 @@ start_vision() {
         || die "could not activate staged vision files on $(worker_host 1)"
       [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
-      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
       local wcmd
       wcmd='test -n "$HOME" && '
       wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
@@ -126,7 +128,7 @@ start_vision() {
       wcmd+=" --entrypoint python3 $(printf '%q' "$IMAGE") /vision/vision_encoder.py"
       wcmd+=" --model /model --host $(printf '%q' "$VISION_BIND") --port $(printf '%q' "$VISION_PORT")"
       wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
-      wcmd+=" --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
+      wcmd+=" --idle-unload-s $(printf '%q' "$VISION_IDLE_UNLOAD_S") --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
       for _ in $(seq 1 "$VISION_WAIT"); do
         vision_ready "$VISION_ADDR" && break
@@ -137,11 +139,11 @@ start_vision() {
     fi
   else
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
-      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB)"
+      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
       docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
@@ -150,6 +152,7 @@ start_vision() {
         "$IMAGE" /vision/vision_encoder.py \
           --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
+          --idle-unload-s "$VISION_IDLE_UNLOAD_S" \
           --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
       for _ in $(seq 1 "$VISION_WAIT"); do
         vision_ready "$VISION_ADDR" && break
@@ -198,8 +201,7 @@ done
 (( ${#PARALLEL} <= 2 && PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
-check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
-check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
+check_runtime_memory_knobs
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
 done
@@ -292,6 +294,15 @@ log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
 for r in 0 1; do
   log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
 done
+log "Memory guardrails: pool=$POOL_TOKENS tokens (context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / ws=${PF_WS_FLOOR_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} programs_max=${PROGRAMS_MAX}${DRAFT_GRAPHS_MAX:+ draft_graphs_max=$DRAFT_GRAPHS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+if (( _POOL_TOKENS_DEFAULTED && CONTEXT < 1048576 )); then
+  _suggested_pool=$(( ((CONTEXT + 511) / 512) * 512 * PARALLEL ))
+  warn "CONTEXT=$CONTEXT limits each stream, but the shared KV pool is still POOL_TOKENS=$POOL_TOKENS."
+  if (( _suggested_pool < POOL_TOKENS )); then
+    warn "To reduce KV memory, consider setting POOL_TOKENS=$_suggested_pool for $PARALLEL slots in scripts/local.sh (smaller pools leave less room for cached sessions)."
+  fi
+  unset _suggested_pool
+fi
 
 if (( ! DRY )); then
   if exists_here || exists_worker 1; then ./stop.sh; fi
@@ -315,24 +326,136 @@ if (( ! DRY )); then
 fi
 
 # ---------------------------------------------------------------- 3. launch
+FG_TMPDIR=""
 foreground() {
-  local watch w code
-  trap './stop.sh; exit 130' INT TERM
+  local target=${1:-$CONTAINER_NAME}
+  local poll_s=${FOREGROUND_POLL_S:-30}
+  local confirm_s=${FOREGROUND_CONFIRM_S:-5}
+  local wait_poll_s=${FOREGROUND_WAIT_POLL_S:-2}
+  local log_backoff_s=${FOREGROUND_LOG_BACKOFF_S:-2}
+  local tmpdir=${FG_TMPDIR:-}
+  if [[ -z "$tmpdir" || ! -d "$tmpdir" ]]; then
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dsv41-fg.XXXXXX") || die "could not create foreground state directory"
+  fi
+  local watch_pid="" logs_pid="" wait_pid="" code=1 wait_rc=0
+  local worker_dead_flag="$tmpdir/worker-dead"
+  local code_file="$tmpdir/exit-code"
+  local probe_file="$tmpdir/worker-state"
+
+  _fg_cleanup_helpers() {
+    local p
+    for p in "$watch_pid" "$logs_pid" "$wait_pid"; do
+      [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+    done
+    for p in "$watch_pid" "$logs_pid" "$wait_pid"; do
+      [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+    done
+    watch_pid=""; logs_pid=""; wait_pid=""
+  }
+  _fg_on_signal() {
+    trap '' INT TERM
+    _fg_cleanup_helpers
+    rm -rf -- "$tmpdir"
+    ./stop.sh || true
+    exit 130
+  }
+  trap _fg_on_signal INT TERM
+
+  # Worker watchdog: single-SSH tri-state probe (backgrounded so SIGTERM interrupts active SSH);
+  # stays alive until the parent terminates it, and retries stopping rank 0 if a stop fails transiently.
   ( exec 8>&-
-    while sleep 30; do
-      running_here || exit 0
-      worker 1 true 2>/dev/null || continue
-      running_worker 1 && continue
-      warn "rank 1 on $(worker_host 1) exited: stopping rank 0"
-      docker stop -t "${STOP_TIMEOUT:-30}" "$CONTAINER_NAME" >/dev/null 2>&1
-      exit 1
+    child_pid=""
+    trap '[[ -n "$child_pid" ]] && { kill "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; }; exit 0' INT TERM
+    fails=0
+    unknown_streak=0
+    while :; do
+      if (( fails > 0 )); then sleep_s=$confirm_s; else sleep_s=$poll_s; fi
+      sleep "$sleep_s" & child_pid=$!; wait "$child_pid" 2>/dev/null || exit 0; child_pid=""
+      : > "$probe_file"
+      worker_container_state 1 "$CONTAINER_NAME" > "$probe_file" & child_pid=$!
+      wait "$child_pid" 2>/dev/null || true; child_pid=""
+      st=$(cat "$probe_file" 2>/dev/null || echo unknown)
+      case "$st" in
+        running)
+          fails=0; unknown_streak=0 ;;
+        stopped|missing)
+          unknown_streak=0
+          (( ++fails ))
+          if (( fails >= 2 )); then
+            warn "rank 1 on $(worker_host 1) confirmed $st ($fails checks): stopping rank 0"
+            : > "$worker_dead_flag"
+            while :; do
+              DOCKER_TIMEOUT_S=$(( ${STOP_TIMEOUT:-30} + 15 )) _docker_bounded stop -t "${STOP_TIMEOUT:-30}" "$target" >/dev/null 2>&1 & child_pid=$!
+              stop_rc=0; wait "$child_pid" 2>/dev/null || stop_rc=$?; child_pid=""
+              if (( stop_rc == 0 )); then
+                break
+              fi
+              if [[ "$(_docker_bounded inspect -f '{{.State.Running}}' "$target" 2>/dev/null || true)" == false ]]; then
+                break
+              fi
+              warn "failed to stop rank 0 after confirmed worker $st (rc=$stop_rc); retrying in ${confirm_s}s"
+              sleep "$confirm_s" & child_pid=$!; wait "$child_pid" 2>/dev/null || exit 0; child_pid=""
+            done
+            # Keep alive until parent's authoritative waiter observes head exit and terminates helpers.
+            while :; do
+              sleep "$poll_s" & child_pid=$!; wait "$child_pid" 2>/dev/null || exit 0; child_pid=""
+            done
+          fi
+          warn "rank 1 on $(worker_host 1) reported $st; confirming in ${confirm_s}s" ;;
+        *)
+          fails=0
+          (( ++unknown_streak ))
+          if (( unknown_streak == 1 || unknown_streak % 10 == 0 )); then
+            warn "rank 1 on $(worker_host 1) probe returned unknown (streak $unknown_streak); keeping rank 0 running"
+          fi ;;
+      esac
     done ) &
-  watch=$!
-  docker logs -f "$CONTAINER_NAME" || true
-  kill "$watch" 2>/dev/null || true
-  w=0; wait "$watch" || w=$?
-  code=$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null || echo 1)
-  [[ "$w" != 1 || "$code" != 0 ]] || code=1
+  watch_pid=$!
+
+  # Best-effort log follower: reconnects on EOF/log rotation until the parent terminates it.
+  ( exec 8>&-
+    child_pid=""
+    trap '[[ -n "$child_pid" ]] && { kill "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; }; exit 0' INT TERM
+    first=1
+    while :; do
+      if (( first )); then
+        docker logs -f "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
+        first=0
+      else
+        docker logs -f --tail 0 "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
+      fi
+      sleep "$log_backoff_s" & child_pid=$!; wait "$child_pid" 2>/dev/null || exit 0; child_pid=""
+    done ) &
+  logs_pid=$!
+
+  # Authoritative rank-0 waiter: only a confirmed exit code ends the foreground loop; internal waiter errors retry.
+  while :; do
+    if ! : > "$code_file" 2>/dev/null; then
+      warn "could not prepare rank 0 exit-code file ($code_file); retrying"
+      sleep "$wait_poll_s" & wait_pid=$!; wait "$wait_pid" 2>/dev/null || true; wait_pid=""
+      continue
+    fi
+    ( exec 8>&-
+      container_wait_code "$target" "$wait_poll_s" > "$code_file" ) &
+    wait_pid=$!
+    wait_rc=0
+    wait "$wait_pid" 2>/dev/null || wait_rc=$?
+    wait_pid=""
+    if (( wait_rc == 0 )) && [[ -s "$code_file" ]]; then
+      read -r code < "$code_file" || code=""
+      if [[ "$code" =~ ^[0-9]+$ ]]; then
+        break
+      fi
+    fi
+    warn "rank 0 waiter exited without a confirmed exit code (rc=$wait_rc); retrying"
+    sleep "$wait_poll_s" & wait_pid=$!; wait "$wait_pid" 2>/dev/null || true; wait_pid=""
+  done
+
+  _fg_cleanup_helpers
+  if [[ -e "$worker_dead_flag" && "$code" == 0 ]]; then
+    code=1
+  fi
+  rm -rf -- "$tmpdir"
   worker 1 "docker stop -t ${STOP_TIMEOUT:-30} '$CONTAINER_NAME'" >/dev/null 2>&1 || true
   exit "$code"
 }
@@ -481,6 +604,11 @@ fi
 
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
+if (( ! DRY )) && [[ "${FOREGROUND:-0}" == 1 ]]; then
+  FG_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/dsv41-fg.XXXXXX") || die "could not create foreground state directory"
+  trap '[[ -n "${FG_TMPDIR:-}" ]] && rm -rf -- "$FG_TMPDIR"' EXIT
+fi
+
 start_vision
 vision_unlock
 
@@ -548,8 +676,10 @@ if (( DRY )); then
   exit 0
 fi
 log "Rank 0 here: ${SERVE[*]}"
-"${here[@]}" >/dev/null
-[[ "${FOREGROUND:-0}" != 1 ]] || foreground
+HEAD_CID=$("${here[@]}")
+HEAD_CID=${HEAD_CID%%$'\n'*}
+[[ "$HEAD_CID" =~ ^[0-9a-f]{12,64}$ ]] || HEAD_CID="$CONTAINER_NAME"
+[[ "${FOREGROUND:-0}" != 1 ]] || foreground "$HEAD_CID"
 
 # ---------------------------------------------------------------- 4. load
 step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"

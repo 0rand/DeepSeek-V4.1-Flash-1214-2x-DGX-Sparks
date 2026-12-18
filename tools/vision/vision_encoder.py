@@ -100,7 +100,7 @@ assert args.vision_n_layers > 0
 _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
-_last = time.time()
+_last = time.monotonic()
 _cache = OrderedDict()  # sha256 digest -> (rows, hash_u64, grid, bf16_bytes)
 _cache_bytes = 0
 _cache_max_bytes = max(0, a.cache_mib) << 20
@@ -327,6 +327,7 @@ def row_limit(req):
 
 
 def handle(req):
+    global _last
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
@@ -376,7 +377,17 @@ def handle(req):
             if did_cuda:
                 gc.collect()
                 torch.cuda.empty_cache()
-    return out, b"".join(blobs)
+            _last = time.monotonic()
+    return out, blobs
+
+
+def send_reply(sock, hdr, blobs=()):
+    j = json.dumps(hdr).encode()
+    payload_len = sum(len(b) for b in blobs)
+    sock.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", payload_len))
+    for blob in blobs:
+        if blob:
+            sock.sendall(blob)
 
 
 def recv_exact(s, n):
@@ -389,43 +400,46 @@ def recv_exact(s, n):
     return bytes(b)
 
 
+def handle_frame(s):
+    try:
+        (n,) = struct.unpack("<I", recv_exact(s, 4))
+    except ConnectionError:
+        return False
+    if n > (256 << 20):
+        return False
+    blobs = ()
+    try:
+        req = json.loads(recv_exact(s, n))
+        if req == {"ping": True}:
+            # Never take the encoder or decoder locks or extend the idle unload timer.
+            pong = b'{"ok":true}'
+            s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+            return True
+        if "videos" in req:
+            try:
+                hdr = {"ok": True, "videos": decode_videos(req)}
+            except MediaError:
+                raise
+            except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                log("video error:", repr(e))
+                raise MediaError("the video could not be processed") from e
+        else:
+            imgs, blobs = handle(req)
+            hdr = {"ok": True, "images": imgs}
+    except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+        log("error:", repr(e))
+        hdr, blobs = {"ok": False, "error": str(e)[:500]}, ()
+        if isinstance(e, TooManyRows):
+            hdr["code"] = "too_many_rows"
+    send_reply(s, hdr, blobs)
+    return True
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
-        global _last
         s = self.request
-        while True:
-            try:
-                (n,) = struct.unpack("<I", recv_exact(s, 4))
-            except ConnectionError:
-                return
-            if n > (256 << 20):
-                return
-            try:
-                req = json.loads(recv_exact(s, n))
-                if req == {"ping": True}:
-                    # Never take the encoder or decoder locks or extend the idle unload timer.
-                    pong = b'{"ok":true}'
-                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
-                    continue
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+        while handle_frame(s):
+            pass
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -433,16 +447,23 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
 
-def unloader():
+def maybe_unload_idle():
     global _model
+    with _lock:
+        if _model is not None and time.monotonic() - _last > a.idle_unload_s:
+            _model = None
+            _cache_clear()
+            gc.collect()
+            torch.cuda.empty_cache()
+            log("idle: weights unloaded")
+            return True
+    return False
+
+
+def unloader():
     while a.idle_unload_s > 0:
         time.sleep(30)
-        with _lock:
-            if _model is not None and time.time() - _last > a.idle_unload_s:
-                _model = None
-                _cache_clear()
-                torch.cuda.empty_cache()
-                log("idle: weights unloaded")
+        maybe_unload_idle()
 
 
 def warmup():
@@ -459,16 +480,19 @@ def main():
     global _last
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+        with _lock:
+            _last = time.monotonic()
         if os.environ.get("VISION_WARMUP", "0") == "1":
             from concurrent.futures import ThreadPoolExecutor
 
             # Like a request, run on a short-lived thread. Propagate failures before binding.
-            t0 = time.time()
+            t0 = time.monotonic()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 rows = pool.submit(warmup).result()
             gc.collect()
             torch.cuda.empty_cache()
-            _last = time.time()
+            with _lock:
+                _last = time.monotonic()
             log(f"vision warmup complete: {rows} rows in {_last - t0:.2f} s")
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)

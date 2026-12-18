@@ -90,6 +90,8 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
+_POOL_TOKENS_DEFAULTED=0
+[[ -n "${POOL_TOKENS:-}" ]] || _POOL_TOKENS_DEFAULTED=1
 POOL_TOKENS="${POOL_TOKENS:-1572864}"
 PARALLEL="${PARALLEL:-4}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
@@ -102,8 +104,10 @@ LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning th
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
-# Optional host program limit per row or decode cache. Zero keeps every program.
-PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-}}"
+# Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
+GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
+PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
+DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-0}"
 KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
 KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
@@ -224,8 +228,9 @@ VISION_ADDR="${VISION_ADDR:-}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
-VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-0}"
+VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-1}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-0}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 # spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.
@@ -241,6 +246,12 @@ SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
+_PF_WS_FLOOR_EXPLICIT=0
+[[ -n "${PF_WS_FLOOR_GIB:-${TF_DSV41_PF_WS_FLOOR_GIB:-}}" ]] && _PF_WS_FLOOR_EXPLICIT=1
+PF_WS_FLOOR_GIB="${PF_WS_FLOOR_GIB:-${TF_DSV41_PF_WS_FLOOR_GIB:-}}"
+_GRAPH_FLOOR_EXPLICIT=0
+[[ -n "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] && _GRAPH_FLOOR_EXPLICIT=1
+GRAPH_FLOOR_GIB="${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}"
 # Optional reserve for memory that grows once after startup (graphs, host programs, Engram cache, held sessions). Unset: engine default (0).
 POST_BOOT_GIB="${POST_BOOT_GIB:-${TF_DSV41_POST_BOOT_GIB:-}}"
 PLAN_TIMEOUT="${PLAN_TIMEOUT:-1800}"
@@ -287,8 +298,76 @@ check_nonneg_finite_gib() {
   local name=$1 val=$2 max=${3:-17179869183}
   [[ -z "$val" ]] && return 0
   [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "$name must be a non-negative number, not $val"
-  awk -v v="$val" -v m="$max" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0 && v <= m) }' \
+  LC_ALL=C awk -v v="$val" -v m="$max" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0 && v <= m) }' \
     || die "$name must be a finite number from 0 to $max, not $val"
+}
+
+check_nonneg_int_range() {
+  local name=$1 val=$2 max=$3 max_digits=${#3}
+  [[ -z "$val" ]] && return 0
+  [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]] && (( ${#val} <= max_digits && val <= max )) \
+    || die "$name must be an integer from 0 to $max, not $val"
+}
+
+# Derive safe runtime floors when unset so lowering FLOOR_HARD_GIB to 2.0 does not drag graph/workspace
+# floors down onto MEMGUARD_GIB, while preserving explicit overrides (including higher hard/workspace floors).
+resolve_runtime_floors() {
+  local hard=2.0 ws
+  if [[ "$FLOOR_HARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$FLOOR_HARD_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
+    hard=$FLOOR_HARD_GIB
+  fi
+  if [[ -z "$PF_WS_FLOOR_GIB" ]]; then
+    PF_WS_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" 'BEGIN {
+      v = (h > 3.0 ? h : 3.0)
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+  fi
+  ws=3.0
+  if [[ "$PF_WS_FLOOR_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$PF_WS_FLOOR_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
+    ws=$PF_WS_FLOOR_GIB
+  fi
+  if [[ -z "$GRAPH_FLOOR_GIB" ]]; then
+    GRAPH_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" -v w="$ws" 'BEGIN {
+      a = h + 0.0625
+      b = w + 0.125
+      v = 3.5
+      if (a > v) v = a
+      if (b > v) v = b
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+  fi
+}
+
+check_runtime_memory_knobs() {
+  check_nonneg_finite_gib FLOOR_GIB "$FLOOR_GIB"
+  check_nonneg_finite_gib FLOOR_HARD_GIB "$FLOOR_HARD_GIB"
+  check_nonneg_finite_gib SERVE_DIP_GIB "$SERVE_DIP_GIB"
+  check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
+  check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
+  check_nonneg_finite_gib PF_WS_FLOOR_GIB "$PF_WS_FLOOR_GIB"
+  check_nonneg_finite_gib GRAPH_FLOOR_GIB "$GRAPH_FLOOR_GIB"
+  LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v f="$FLOOR_GIB" 'BEGIN { exit !(h > 0 && h <= f) }' \
+    || die "FLOOR_HARD_GIB ($FLOOR_HARD_GIB) must be > 0 and <= FLOOR_GIB ($FLOOR_GIB)"
+  check_nonneg_int_range GRAPHS_MAX "$GRAPHS_MAX" 2147483647
+  check_nonneg_int_range PROGRAMS_MAX "$PROGRAMS_MAX" 4294967295
+  check_nonneg_int_range DRAFT_GRAPHS_MAX "$DRAFT_GRAPHS_MAX" 4294967295
+  resolve_runtime_floors
+  if (( _PF_WS_FLOOR_EXPLICIT )) && LC_ALL=C awk -v w="$PF_WS_FLOOR_GIB" -v h="$FLOOR_HARD_GIB" 'BEGIN { exit !(w < h) }'; then
+    warn "PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB is below FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
+  fi
+  if (( _GRAPH_FLOOR_EXPLICIT )); then
+    local derived
+    derived=$(LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v w="$PF_WS_FLOOR_GIB" 'BEGIN {
+      a = h + 0.0625; b = w + 0.125; v = (a > b ? a : b)
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+    if LC_ALL=C awk -v g="$GRAPH_FLOOR_GIB" -v d="$derived" 'BEGIN { exit !(g < d) }'; then
+      warn "GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB is below the derived capture floor (${derived} GiB from FLOOR_HARD_GIB=$FLOOR_HARD_GIB, PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB)"
+    fi
+  fi
+  if [[ "$MEMGUARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v g="$GRAPH_FLOOR_GIB" -v m="$MEMGUARD_GIB" 'BEGIN { exit !(m > 0 && g <= m) }'; then
+    warn "GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB is at or below MEMGUARD_GIB=$MEMGUARD_GIB; graph captures may trip memguard"
+  fi
 }
 
 check_prefill_rows() {
@@ -304,6 +383,7 @@ check_prefill_rows() {
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
   local -n _out=$1
+  resolve_runtime_floors
   _out=(
     "TF_EXPERIMENTAL=deepseek"
     "TF_TP_WORLD=$TP"
@@ -401,9 +481,11 @@ dsv41_engine_env() {
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
   [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
-  [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
-  [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
+  [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
+  [[ -z "$GRAPH_FLOOR_GIB" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB")
+  [[ -z "$GRAPHS_MAX" ]] || _out+=("TF_DSV41_GRAPHS_MAX=$GRAPHS_MAX")
   [[ -z "$PROGRAMS_MAX" ]] || _out+=("TF_DSV41_PROGRAMS_MAX=$PROGRAMS_MAX")
+  [[ -z "$DRAFT_GRAPHS_MAX" ]] || _out+=("TF_DSV41_DRAFT_GRAPHS_MAX=$DRAFT_GRAPHS_MAX")
   _out+=(
     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
     "TF_TP_MAILBOX_MAX_KB=1024"

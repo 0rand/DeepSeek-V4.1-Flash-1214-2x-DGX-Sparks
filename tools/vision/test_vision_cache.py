@@ -7,7 +7,10 @@ torch/PIL/model imports around an isolated load of vision_encoder.py.
 
 import hashlib
 import importlib.util
+import json
+import struct
 import sys
+import tracemalloc
 import types
 import unittest
 from pathlib import Path
@@ -109,14 +112,15 @@ class VisionLruCacheTests(unittest.TestCase):
         out1, b1 = mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual(len(enc), 1)
         self.assertEqual(len(cuda_flush), 1)
-        self.assertEqual(len(b1), 400 << 10)
+        self.assertEqual(len(b1), 1)
+        self.assertEqual(len(b1[0]), 400 << 10)
         self.assertEqual(mod._cache_bytes, 400 << 10)
 
         # Repeat -> cache hit, no ViT call, no CUDA flush, identical bytes & hash
         out2, b2 = mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual(len(enc), 1)
         self.assertEqual(len(cuda_flush), 1)
-        self.assertEqual(b2, b1)
+        self.assertEqual(b"".join(b2), b"".join(b1))
         self.assertEqual(out2[0]["hash"], out1[0]["hash"])
         self.assertEqual(out2[0]["rows"], 10)
 
@@ -156,8 +160,8 @@ class VisionLruCacheTests(unittest.TestCase):
             return _FakeSpan(10, b"\xaa" * (2 << 20)), grid
 
         mod.encode = huge_encode
-        _, blob = mod.handle({"images": [{"raw": b"huge"}]})
-        self.assertEqual(len(blob), 2 << 20)
+        _, blobs = mod.handle({"images": [{"raw": b"huge"}]})
+        self.assertEqual(sum(len(b) for b in blobs), 2 << 20)
         # Existing entry retained, oversized entry not cached, byte count unchanged
         self.assertIn(hashlib.sha256(b"small").digest(), mod._cache)
         self.assertNotIn(hashlib.sha256(b"huge").digest(), mod._cache)
@@ -188,16 +192,115 @@ class VisionLruCacheTests(unittest.TestCase):
         enc, cuda_flush = self._wire_stubs(mod, blob_size=200 << 10, rows=10)
         mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual((len(enc), len(cuda_flush)), (1, 1))
-        out, blob = mod.handle({"images": [{"raw": b"imgA"}, {"raw": b"imgB"}]})
+        out, blobs = mod.handle({"images": [{"raw": b"imgA"}, {"raw": b"imgB"}]})
         self.assertEqual((len(enc), len(cuda_flush)), (2, 2))
         self.assertEqual(len(out), 2)
-        self.assertEqual(len(blob), 400 << 10)
+        self.assertEqual(len(blobs), 2)
+        self.assertEqual(sum(len(b) for b in blobs), 400 << 10)
 
         # Idle unload clears cached embeddings
         with mod._lock:
             mod._cache_clear()
         self.assertEqual(len(mod._cache), 0)
         self.assertEqual(mod._cache_bytes, 0)
+
+    def test_segmented_reply_framing_and_no_full_batch_copy(self):
+        mod = _load_encoder(["--model", str(ENCODER_PATH.parent), "--cache-mib", "0"])
+        blob_size = 2 << 20  # 2 MiB per image x 2 images = 4 MiB payload
+        self._wire_stubs(mod, blob_size=blob_size, rows=10)
+        mod.fetch = lambda rec: rec["raw"].encode()
+
+        req_bytes = json.dumps({"images": [{"raw": "img1"}, {"raw": "img2"}]}).encode()
+        wire_in = struct.pack("<I", len(req_bytes)) + req_bytes
+
+        class _SinkSocket:
+            def __init__(self, data: bytes):
+                self._buf = memoryview(data)
+                self._pos = 0
+                self.chunk_sizes = []
+                self.header_chunk = b""
+                self.digest = hashlib.sha256()
+
+            def recv(self, n: int) -> bytes:
+                if self._pos >= len(self._buf):
+                    return b""
+                end = min(len(self._buf), self._pos + n)
+                out = bytes(self._buf[self._pos:end])
+                self._pos = end
+                return out
+
+            def sendall(self, data: bytes):
+                self.chunk_sizes.append(len(data))
+                if not self.header_chunk:
+                    self.header_chunk = bytes(data)
+                else:
+                    self.digest.update(data)
+
+        sock = _SinkSocket(wire_in)
+        tracemalloc.start()
+        try:
+            self.assertTrue(mod.handle_frame(sock))
+            current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Header frame sent first, followed by each image blob without joining into a 4 MiB buffer.
+        self.assertEqual(len(sock.chunk_sizes), 3)
+        self.assertEqual(sock.chunk_sizes[1:], [blob_size, blob_size])
+        (hdr_len,) = struct.unpack("<I", sock.header_chunk[:4])
+        hdr = json.loads(sock.header_chunk[4:4 + hdr_len])
+        (payload_len,) = struct.unpack("<Q", sock.header_chunk[4 + hdr_len:12 + hdr_len])
+        self.assertTrue(hdr["ok"])
+        self.assertEqual(len(hdr["images"]), 2)
+        self.assertEqual(payload_len, 2 * blob_size)
+        expected_digest = hashlib.sha256((b"\x01" * blob_size) + (b"\x02" * blob_size)).hexdigest()
+        self.assertEqual(sock.digest.hexdigest(), expected_digest)
+        # Peak stays well below ~2x payload on a fresh connection (old code joined + concatenated),
+        # and after handle_frame returns, payload buffers are released (not retained between frames).
+        self.assertLess(peak, int(2.6 * blob_size))
+        self.assertLess(current, 512 << 10)
+
+    def test_idle_unload_does_not_race_with_just_completed_request(self):
+        import threading
+
+        mod = _load_encoder(["--model", str(ENCODER_PATH.parent), "--cache-mib", "1", "--idle-unload-s", "10"])
+        self._wire_stubs(mod, blob_size=64 << 10, rows=4)
+        mod._model = ("vit", "aligner", {})
+        # Pretend the model was previously idle far past idle_unload_s.
+        mod._last = mod.time.monotonic() - 100.0
+        in_encode = threading.Event()
+        release_encode = threading.Event()
+        orig_encode = mod.encode
+
+        def gated_encode(p, t, g):
+            in_encode.set()
+            release_encode.wait(timeout=5.0)
+            return orig_encode(p, t, g)
+
+        mod.encode = gated_encode
+        unload_result = []
+
+        def run_req():
+            mod.handle({"images": [{"raw": b"fresh"}]})
+
+        def run_unloader():
+            in_encode.wait(timeout=5.0)
+            unload_result.append(mod.maybe_unload_idle())
+
+        t_req = threading.Thread(target=run_req)
+        t_unl = threading.Thread(target=run_unloader)
+        t_req.start()
+        t_unl.start()
+        in_encode.wait(timeout=5.0)
+        # Give unloader thread a moment to block on _lock before handle() finishes.
+        mod.time.sleep(0.05)
+        release_encode.set()
+        t_req.join(timeout=5.0)
+        t_unl.join(timeout=5.0)
+
+        self.assertEqual(unload_result, [False])
+        self.assertIsNotNone(mod._model)
+        self.assertEqual(len(mod._cache), 1)
 
 
 if __name__ == "__main__":
