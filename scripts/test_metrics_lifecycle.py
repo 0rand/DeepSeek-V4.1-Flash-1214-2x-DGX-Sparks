@@ -60,6 +60,7 @@ detect_links() {
   LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1)
 }
 rank_nccl_env() { :; }
+vision_ready() { return 0; }
 rank_nccl_args() { NCCL_ARGS=(); }
 image_ident() { echo image-ident; }
 memguard_start() { :; }
@@ -225,7 +226,7 @@ class MetricsLifecycle(unittest.TestCase):
         self.assert_ok(before)
         self.assertNotIn(TOKEN, before.stdout)
         for key, value in (("TF_METRICS_HOST", "192.0.2.1"), ("TF_METRICS_PORT", "8102"),
-                           ("VISION_METRICS_PORT", "18952"), ("TENSORFOLD_PHASE_METRICS", "0")):
+                           ("VISION_METRICS_PORT", "18953"), ("TENSORFOLD_PHASE_METRICS", "0")):
             with self.subTest(key=key):
                 after = self.shell("prepared_state", {key: value})
                 self.assert_ok(after)

@@ -14,7 +14,7 @@ remains unchanged).
 | Head API | `http://127.0.0.1:8888` | Existing API; `/metrics` and `/v1/metrics` are the canonical Prometheus scrape |
 | Head diagnostics | `http://127.0.0.1:8888/v1/load`, `/v1/memory` | Additive `telemetry` Snapshot on live head; not a second scrape target |
 | Worker follower | `http://127.0.0.1:8101/metrics` (inside container) | Rank-1 local counters/resources; no cluster request double counts. Default loopback binding: tunnel it (`ssh -L 8101:127.0.0.1:8101 <worker>`) or expose `TF_METRICS_HOST` on a private address |
-| Vision sidecar | `http://127.0.0.1:18951/metrics` (inside container) | Owned by `tools/vision/vision_encoder.py`; does not take the encode lock or run inference |
+| Vision sidecar | `http://127.0.0.1:18952/metrics` (inside container) | Owned by `tools/vision/vision_encoder.py`; does not take the encode lock or run inference |
 
 Metrics-only auth is optional when a listener is loopback-only and required
 when it is non-loopback. `start.sh` provisions a mode-600 key at
@@ -24,7 +24,7 @@ the API key or TP rank secret, and never prints key contents. Set
 `TF_METRICS_PORT=0` or `VISION_METRICS_PORT=0` to disable a listener.
 
 Relevant recipe settings: `TF_METRICS_HOST` (`127.0.0.1`), `TF_METRICS_PORT`
-(`8101`), `VISION_METRICS_HOST` (`127.0.0.1`), `VISION_METRICS_PORT` (`18951`),
+(`8101`), `VISION_METRICS_HOST` (`127.0.0.1`), `VISION_METRICS_PORT` (`18952`),
 `METRICS_KEY_FILE`, `TF_METRICS_KEY_FILE`, `VISION_METRICS_KEY_FILE`,
 `TENSORFOLD_PHASE_METRICS` (`1`). `scripts/local.sh` is deliberately untouched.
 

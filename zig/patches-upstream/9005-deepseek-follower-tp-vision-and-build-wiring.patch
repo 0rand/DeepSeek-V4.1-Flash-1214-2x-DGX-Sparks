@@ -482,7 +482,7 @@ index f2a21095..dbf9d80a 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index a77d1371..2a7d04fd 100644
+index cf820207..dbaa6607 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -47,10 +47,10 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
@@ -493,8 +493,8 @@ index a77d1371..2a7d04fd 100644
 +        try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_METRICS_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 124, 74, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 124, 75, 45, 56 }, counts);
+-    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 124, 76, 45, 56 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -1410,7 +1410,7 @@ index 8ab00fd4..fbe498d5 100644
          // no key: the committed ids are the key, and an image prompt resumes and keeps only its text before the image
          try ss.setKey(media.plan.key);
 diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
-index 4151d039..02080ab6 100644
+index 883e294b..ea725c84 100644
 --- a/zig/src/families/deepseek_v41/vision_sidecar.zig
 +++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
 @@ -3,8 +3,10 @@ const std = @import("std");
@@ -1424,7 +1424,7 @@ index 4151d039..02080ab6 100644
      host: [4]u8 = .{ 127, 0, 0, 1 },
      port: u16 = 18950,
      max_images: u32 = 50,
-@@ -190,6 +192,16 @@ pub const Sidecar = struct {
+@@ -200,6 +202,16 @@ pub const Sidecar = struct {
      /// receives BF16 [rows, 5120] rows packed into `PreparedImage.pixels` ([]f32).
      pub fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
          const self: *const Sidecar = @ptrCast(@alignCast(ctx));
@@ -1441,7 +1441,7 @@ index 4151d039..02080ab6 100644
          const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
          const b64 = try a.alloc(u8, enc_len);
          defer a.free(b64);
-@@ -199,6 +211,7 @@ pub const Sidecar = struct {
+@@ -209,6 +221,7 @@ pub const Sidecar = struct {
          const req = try std.fmt.allocPrint(a, "{{\"images\":[{{\"data\":\"{s}\"}}],\"max_rows\":{d}}}", .{ b64, cap });
          defer a.free(req);
  
@@ -1449,7 +1449,7 @@ index 4151d039..02080ab6 100644
          const res = try self.rpc(a, req);
          const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
          if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
-@@ -225,6 +238,15 @@ pub const Sidecar = struct {
+@@ -235,6 +248,15 @@ pub const Sidecar = struct {
          };
      }
  
@@ -1466,7 +1466,7 @@ index 4151d039..02080ab6 100644
          return switch (err) {
              error.VisionConnect => "vision encoder sidecar is unreachable (TF_DSV41_VISION_ADDR)",
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 4ce27447..19ac0f19 100644
+index 8ec73002..fa04e0a1 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -3,6 +3,9 @@ const std = @import("std");

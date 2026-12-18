@@ -206,7 +206,7 @@ class _Server(ThreadingHTTPServer):
 
 
 class Listener:
-    def __init__(self, metrics, host="127.0.0.1", port=18951, key_file=None):
+    def __init__(self, metrics, host="127.0.0.1", port=18952, key_file=None):
         address = ipaddress.ip_address("127.0.0.1" if host == "localhost" else host)
         token = None
         if key_file:
@@ -257,7 +257,7 @@ class Listener:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18951)
+    parser.add_argument("--port", type=int, default=18952)
     parser.add_argument("--key-file")
     args = parser.parse_args()
     listener = Listener(Metrics(), args.host, args.port, args.key_file).start()
