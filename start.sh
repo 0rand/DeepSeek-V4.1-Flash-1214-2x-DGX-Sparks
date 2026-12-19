@@ -100,6 +100,51 @@ vision_unlock() {
   exec 9>&-
 }
 
+wait_vision() {
+  local on_worker=$1 state="" running="" code="" vlogs="" where="" check_cmd="" _vline=""
+  if [[ "$on_worker" == 1 ]]; then
+    where=" on $(worker_host 1)"
+    check_cmd="ssh $(worker_host 1) docker logs $VISION_CONTAINER"
+  else
+    check_cmd="docker logs $VISION_CONTAINER"
+  fi
+  for _ in $(seq 1 "$VISION_WAIT"); do
+    vision_ready "$VISION_ADDR" && return 0
+    if [[ "$on_worker" == 1 ]]; then
+      state=$(worker 1 "docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' $(printf '%q' "$VISION_CONTAINER") 2>/dev/null" || true)
+    else
+      state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$VISION_CONTAINER" 2>/dev/null || true)
+    fi
+    if [[ "$state" == false\ * ]]; then
+      read -r running code <<< "$state" || true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$running" != false ]]; then
+    vision_ready "$VISION_ADDR" && return 0
+  fi
+  if [[ "$on_worker" == 1 ]]; then
+    vlogs=$(worker 1 "docker logs --tail 20 $(printf '%q' "$VISION_CONTAINER") 2>&1" || true)
+  else
+    vlogs=$(docker logs --tail 20 "$VISION_CONTAINER" 2>&1 || true)
+  fi
+  if [[ -n "$vlogs" ]]; then
+    warn "last lines of $VISION_CONTAINER$where:"
+    while IFS= read -r _vline; do printf '  %s\n' "$_vline" >&2; done <<< "$vlogs"
+  fi
+  if [[ "$vlogs" == *"No CUDA GPUs are available"* || "$vlogs" == *"CUDA driver version is insufficient"* ]]; then
+    warn "CUDA is not reachable inside Docker$where; check host nvidia-smi and test: docker run --rm --gpus all $IMAGE nvidia-smi (if the host driver was updated, reboot or refresh nvidia-ctk and restart docker)"
+  fi
+  if [[ "$running" == false ]]; then
+    die "vision sidecar $VISION_CONTAINER$where exited early (code ${code:-?}) before listening at $VISION_ADDR (check: $check_cmd)"
+  fi
+  if [[ "$on_worker" == 1 ]]; then
+    die "vision sidecar failed health check from rank 0 at $VISION_ADDR on $(worker_host 1) (check: $check_cmd)"
+  fi
+  die "vision sidecar failed health check at $VISION_ADDR (check: $check_cmd)"
+}
+
 start_vision() {
   [[ "${VISION:-1}" == 1 ]] || return 0
   if [[ "$VISION_MALLOC_TUNING" == 1 ]]; then
@@ -130,12 +175,7 @@ start_vision() {
       wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
       wcmd+=" --idle-unload-s $(printf '%q' "$VISION_IDLE_UNLOAD_S") --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        vision_ready "$VISION_ADDR" && break
-        sleep 1
-      done
-      vision_ready "$VISION_ADDR" \
-        || die "vision sidecar failed health check from rank 0 at $VISION_ADDR on $(worker_host 1) (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
+      wait_vision 1
     fi
   else
     if (( DRY )); then
@@ -154,11 +194,7 @@ start_vision() {
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
           --idle-unload-s "$VISION_IDLE_UNLOAD_S" \
           --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        vision_ready "$VISION_ADDR" && break
-        sleep 1
-      done
-      vision_ready "$VISION_ADDR" || die "vision sidecar failed health check at $VISION_ADDR (check: docker logs $VISION_CONTAINER)"
+      wait_vision 0
     fi
   fi
 }

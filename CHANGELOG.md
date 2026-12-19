@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-19 (v1.5.1)
+
+Live-reproduced and fixed six real bugs from open issues and community PRs, verified 100% lossless (`6/6` exact greedy SHA-256 hash parity vs `v1.4.6` and `v1.5.0`) on `spark5` + `spark6`.
+
+- **Patch `0114`** (PR [#277](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/277), fixes [#272](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/272), by `@lxman`): Keep offered tools in the rendered prompt on `tool_choice: "none"` (OpenAI Chat, `/tokenize`, Anthropic Messages, Responses) while keeping reply-time tool calls forbidden — live verified `cached=0` (`1.25s`) → `cached=3,120/3,145` (`0.45s`, `tool_calls=None`).
+- **Patch `0115`** (fixes [#265](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/265), by `@jds1-ai`): Preserve a grid-aligned pre-image text snapshot at `text_end` across whole-prefill (`target.zig`) and piece-prefill (`vision_pieces.zig`) for both `SESSION_MARKS=0` and `=1` with `r.gap=512` RAM-safe deduplication and warm-resume guard — live verified image swap `cached=0` (`1.47s`) → `cached=3,008/3,211` (`0.80s`) with zero cross-image leakage (`vision_order.py` `22/22 PASS`).
+- **Patch `0116`** (PR [#273](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/273), fixes [#266](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/266), by `@lxman`): Support native unspaced `<｜DSML｜parameter>` inside `<｜DSML｜function_calls>` and balanced nested DSML blocks/invokes/parameters inside string and typed tool arguments across both whole and streaming parsers.
+- **Patch `0117`** (PR [#281](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/281), addresses [#279](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/279), by `@lxman`): Flush active decode streams' newly sampled tokens (`deliverReady`) before blocking on joiners' non-join `runFinals()` in `lane_rounds.zig`, reducing client-visible SSE gap stacking.
+- **Patch `0118`** (PR [#271](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/271), by `@matrixfede`): Respect the absolute image read deadline on the active vision socket (and handle `EINTR`/`EAGAIN` on `poll`/`recv`) instead of aborting slow image batches with HTTP `503 VisionIo` after 3 missed health probes — live verified with a 24-image batch (`8.06s`, HTTP `200`).
+- **Vision startup fail-fast (`start.sh`, `scripts/test_scripts.py`, `README.md`)** (PR [#268](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/268), addresses [#256](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/256), by `@lxman`): Fail fast with container logs and CUDA diagnostics when `dsv41-vision` exits early instead of waiting up to `VISION_WAIT` (`180s`) silently.
+
 ## 2026-12-19 (v1.5.0)
 
 Ported strictly lossless engine, vision, config, and 2-Spark fleet operations improvements from `pico-dgx-ds4` (`v1.5`–`v1.6` / `lossless-opt-w4`), hardened via adversarial review and verified bit-for-bit identical against `v1.4.6`.
