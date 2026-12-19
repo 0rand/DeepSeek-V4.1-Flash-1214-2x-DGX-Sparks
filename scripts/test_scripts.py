@@ -1225,6 +1225,40 @@ exit 0
                 p.kill()
                 p.wait()
 
+    def test_pico_ports_defaults_and_forwarding(self):
+        # Default MAX_TOKENS is 262144 (prevents silent 32K thinking truncation).
+        out = subprocess.check_output(
+            [
+                BASH,
+                "-c",
+                "source ./scripts/config.sh; "
+                "tf=(); dsv41_engine_env tf; "
+                'printf "MAX=%s\\n" "$MAX_TOKENS"; '
+                'printf "%s\\n" "${tf[@]}"',
+            ],
+            cwd=str(self.repo),
+            text=True,
+        )
+        self.assertIn("MAX=262144", out)
+
+        env2 = dict(os.environ)
+        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0"})
+        out2 = subprocess.check_output(
+            [
+                BASH,
+                "-c",
+                "source ./scripts/config.sh; "
+                "tf=(); dsv41_engine_env tf; "
+                'printf "%s\\n" "${tf[@]}"',
+            ],
+            cwd=str(self.repo),
+            env=env2,
+            text=True,
+        )
+        self.assertIn("TF_TP_ROCE_EXT_VERBS=0", out2)
+        self.assertIn("TF_TP_ROCE_INLINE=512", out2)
+        self.assertIn("TF_DSV41_L2PF_SKIP_IX=0", out2)
+
 
 if __name__ == "__main__":
     unittest.main()

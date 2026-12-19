@@ -494,7 +494,7 @@ index cf820207..dbaa6607 100644
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 124, 76, 45, 56 }, counts);
++    try t.expectEqual([4]usize{ 125, 76, 45, 56 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
