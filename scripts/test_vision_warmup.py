@@ -22,7 +22,9 @@ class VisionStartupTest(unittest.TestCase):
                    "image_processor": MagicMock(__file__="image_processor.py")}
         spec = importlib.util.spec_from_file_location("encoder", ROOT / "tools/vision/vision_encoder.py")
         enc = self.enc = importlib.util.module_from_spec(spec)
-        argv = ["encoder", "--model", str(ROOT / "tools/vision")]
+        # Fork adaptation: metrics_port=0 keeps the sandbox off real sockets
+        # (the live sidecar owns the default 18952).
+        argv = ["encoder", "--model", str(ROOT / "tools/vision"), "--metrics-port", "0"]
         with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), patch.object(sys, "path", [str(ROOT / "tools/vision")] + sys.path.copy()):
             spec.loader.exec_module(enc)
         events = self.events = []

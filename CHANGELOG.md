@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-19 (fork: upstream v1.4.6 merge)
+
+- Merged upstream v1.4.6 (`924e81c`, `fc5cc7f`) into the fork. No new engine patches: upstream is still
+  `0001`–`0110` (with the known `0089` gap, 109 files), so the telemetry layer `9001`–`9005` was replayed
+  unchanged and the `env_validate_test.zig` rule-count tuple (`{124, 76, 45, 56}`) is unchanged.
+- Union resolutions: `start.sh` keeps the telemetry metrics args/mounts and `VISION_LAUNCHED`/`HEAD_LAUNCHED`
+  cleanup on top of upstream's `--idle-unload-s` sidecar args and `HEAD_CID` foreground handoff;
+  `scripts/config.sh` keeps the `eff_images`/`eff_bias_vl` vision gate alongside upstream's
+  `resolve_runtime_floors`; `tools/vision/vision_encoder.py` ports the metrics listener, `begin`/`finish`
+  accounting and `sample_memory` into upstream's segmented `handle_frame`/`send_reply` framing and
+  lock-guarded monotonic idle timer (`maybe_unload_idle`).
+
+## 2026-12-19 (v1.4.6)
+
+- **Runtime memory guardrails (`scripts/config.sh`, `start.sh`):** Keep the existing `4.0 GiB` boot gate (`FLOOR_HARD_GIB=2.0`, `SERVE_DIP_GIB=2.0`, `POST_BOOT_GIB` unset) while raising default runtime ceilings away from `MEMGUARD_GIB=2.0`: `GRAPH_FLOOR_GIB=3.5` (derived `max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125)` instead of inheriting `2.125 GiB`), `PF_WS_FLOOR_GIB=3.0` (`max(3.0, FLOOR_HARD_GIB)`), `GRAPHS_MAX=24` (up to `48` split row graphs instead of `96`), `PROGRAMS_MAX=64` (instead of `128`), and `VISION_MALLOC_TUNING=1` by default. Exposes opt-in `DRAFT_GRAPHS_MAX` and `VISION_IDLE_UNLOAD_S` (PR [#254](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/254)), preserves raw `TF_DSV41_*` override precedence, warns when `CONTEXT < 1048576` leaves `POOL_TOKENS` at its `1.5M` default, and requires **no Docker/Zig image rebuild** (`image_hash` and `prepared_state` unchanged).
+- **Resilient foreground & systemd lifecycle (`start.sh`, `scripts/nodes.sh`, `systemd/supervise.sh`):** Eliminates false-positive teardown on transient SSH/`docker inspect` hiccups, `docker logs -f` disconnects (e.g. log rotation), or `docker wait` errors. Adds shared `container_wait_code` and direct-SSH-PID tri-state `worker_container_state` helpers, requires two consecutive confirmed worker exits before stopping rank 0 (with stop retries), decouples log following from lifecycle control, and terminates child SSH/Docker helpers cleanly on `SIGTERM`.
+- **Vision sidecar memory & idle-unload safety (`tools/vision/vision_encoder.py`):** Streams segmented BF16 replies without full-batch payload copies and releases per-frame buffers between requests (PR [#270](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/270)), runs `gc.collect()` on idle unload, and updates the monotonic activity timestamp under `_lock` to prevent idle-unload races.
+- **`memguard` diagnostics (`scripts/memguard.sh`):** Captures a concurrent pre-kill `/proc/meminfo` summary alongside top-RSS processes, logs `trigger=hard|sustained`, elapsed time under floor, and failed `docker kill` exit codes (retrying immediately on failed kills while rate-limiting failure logs), and avoids deleting `/dev/null` when `mktemp` fails.
+- **Tests & Docs (`scripts/test_scripts.py`, `scripts/test_vision_malloc.py`, `scripts/test_systemd_unit.py`, `tools/vision/test_vision_cache.py`, `README.md`, `scripts/local.sh.example`):** Expanded offline regression suite to `156` passing tests covering runtime floor derivation/precedence, `image_hash`/`prepared_state` invariance, `memguard` triggers/retries, foreground/systemd resilience, and vision segmented framing + idle-unload concurrency.
+
 ## 2026-12-18 (fork: upstream v1.4.5 merge)
 
 - Replayed the telemetry layer (`9001`–`9005`) onto upstream v1.4.5 (`0001`–`0110`, TF_REF unchanged at `83b5b7f1`).
