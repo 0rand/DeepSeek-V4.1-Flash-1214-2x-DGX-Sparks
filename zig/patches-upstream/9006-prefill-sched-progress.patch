@@ -1,0 +1,376 @@
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const ledger = @import("load_ledger.zig");
+ const LaneHost = @import("lane_host.zig").LaneHost;
++const Rounds = @import("lane_host.zig").Rounds;
+ const Job = LaneHost.Job;
+ 
+ pub const Failure = ledger.reasons.Failure;
+@@ -326,6 +327,7 @@
+     const state = states(h);
+     const progress_ = fillProgress(h);
+     const left = progress_.left;
++    const sched_ = schedProgress(h, state.prefill);
+     return .{
+         .running = @intCast(h.admitted.items.len),
+         .waiting = @intCast(h.queued.items.len),
+@@ -345,10 +347,23 @@
+         .paused = state.paused,
+         .prefill_total = progress_.total,
+         .prefill_processed = progress_.processed,
++        .prefill_sched_done = if (sched_) |sp| sp.done else null,
++        .prefill_sched_total = if (sched_) |sp| sp.total else null,
+         .workset_revision = h.load.workset_revision,
+     };
+ }
+ 
++/// The round planner's scheduled prefill progress, only while a prompt is prefilling: on CUDA's pieces path
++/// the backend never advances `fill_at`, so the gauge moves on the planner's piece offsets instead. Null
++/// without a planner, without a reporting one, or when no admitted prompt is prefilling (a finished workset's
++/// last plan must not linger in the ledger).
++fn schedProgress(h: *const LaneHost, prefilling: u32) ?Rounds.Progress {
++    if (prefilling == 0) return null;
++    const rd = h.rounds orelse return null;
++    const f = rd.vtable.progress orelse return null;
++    return f(rd.ctx);
++}
++
+ fn countCall(h: *LaneHost, p: *Pass) void {
+     if (p.counted_call) return;
+     p.counted_call = true;
+--- a/zig/src/core/lane_host_load_test.zig
++++ b/zig/src/core/lane_host_load_test.zig
+@@ -410,3 +410,121 @@
+     try std.testing.expectEqual(@as(?u32, 1), watch.free);
+     try std.testing.expectEqual(@as(u32, 2), ledger.read().capacity.?.lanes_free);
+ }
++
++/// A round planner that reports scheduled prefill progress, advancing one prompt 3 rows a round.
++const SchedPlan = struct {
++    n: u64 = 0,
++    done: u64 = 0,
++    key: usize = 0,
++    decoding: bool = false,
++
++    fn none(_: *anyopaque) void {}
++    fn noneErr(_: *anyopaque) anyerror!void {}
++    fn admitFn(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
++        const p: *@This() = @ptrCast(@alignCast(ctx));
++        p.key = ask.key;
++        p.n = ask.prompt.len;
++        return .admit;
++    }
++    fn keyFn(_: *anyopaque, _: usize) void {}
++    fn beganFn(_: *anyopaque, _: usize, _: bool) void {}
++    fn planFn(ctx: *anyopaque, pieces: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
++        const p: *@This() = @ptrCast(@alignCast(ctx));
++        pieces.clearRetainingCapacity();
++        finals.clearRetainingCapacity();
++        if (p.decoding) return;
++        if (p.done < p.n - 1) {
++            const end = @min(p.done + 3, p.n - 1);
++            try pieces.append(std.testing.allocator, .{ .key = p.key, .start = p.done, .end = end, .save = false });
++            p.done = end;
++        }
++        if (p.done == p.n - 1) {
++            try finals.append(std.testing.allocator, p.key);
++            p.decoding = true;
++        }
++    }
++    fn progressFn(ctx: *anyopaque) ?api.Rounds.Progress {
++        const p: *@This() = @ptrCast(@alignCast(ctx));
++        if (p.decoding or p.n == 0) return null;
++        return .{ .done = p.done, .total = p.n };
++    }
++    fn rounds(p: *@This()) api.Rounds {
++        return .{ .ctx = p, .vtable = &.{ .begin_admit = none, .admit = admitFn, .admitted = noneErr, .arm = keyFn, .began = beganFn, .plan = planFn, .left = keyFn, .after = noneErr2, .progress = progressFn } };
++    }
++    fn noneErr2(_: *anyopaque, _: f64, _: f64) void {}
++};
++
++test "scheduled prefill progress: the planner's piece offsets reach the ledger while a prompt prefills" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.pieceBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
++    defer {
++        api.Rounds.Test.close(&host); // end what the steps left running
++        host.stop(); // never started: this only frees the host's lists, pieces and finals included
++    }
++    var pl: SchedPlan = .{};
++    host.rounds = pl.rounds();
++    var ledger: Ledger = .init(std.testing.io);
++    ledger.attach(host.engine());
++    defer ledger.detach(false);
++    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 }; // 10 tokens, 3 rows a round
++    var b: Box = .{};
++    const r: Request = .{ .prompt = &prompt, .max_tokens = 4 };
++    try host.engine().submit(1, &r, b.sink());
++    // queued, nothing prefilling: the gauge stays out
++    try std.testing.expectEqual(@as(?u64, null), ledger.read().requests.?.prefill_sched_done);
++    _ = api.Rounds.Test.step(&host); // admitted, its first 3 rows scheduled
++    host.lock();
++    host.unlock(); // the round's last word reaches the ledger
++    var q = ledger.read().requests.?;
++    try std.testing.expectEqual(@as(?u64, 3), q.prefill_sched_done);
++    try std.testing.expectEqual(@as(?u64, 10), q.prefill_sched_total);
++    _ = api.Rounds.Test.step(&host);
++    host.lock();
++    host.unlock();
++    q = ledger.read().requests.?;
++    try std.testing.expectEqual(@as(?u64, 6), q.prefill_sched_done); // the bar moved without any backend fill
++    _ = api.Rounds.Test.step(&host); // rows in: it decodes, and the gauge leaves with the prefill
++    host.lock();
++    host.unlock();
++    q = ledger.read().requests.?;
++    try std.testing.expectEqual(@as(?u64, null), q.prefill_sched_done);
++    try std.testing.expectEqual(@as(?u64, null), q.prefill_sched_total);
++}
++
++test "scheduled prefill progress: a planner without the hook leaves the fields out" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.pieceBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
++    defer {
++        api.Rounds.Test.close(&host);
++        host.stop(); // never started: frees the host's lists, pieces and finals included
++    }
++    var pl: SchedPlan = .{};
++    host.rounds = .{ .ctx = &pl, .vtable = &.{ .begin_admit = SchedPlan.none, .admit = SchedPlan.admitFn, .admitted = SchedPlan.noneErr, .arm = SchedPlan.keyFn, .began = SchedPlan.beganFn, .plan = SchedPlan.planFn, .left = SchedPlan.keyFn, .after = SchedPlan.noneErr2 } };
++    var ledger: Ledger = .init(std.testing.io);
++    ledger.attach(host.engine());
++    defer ledger.detach(false);
++    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 };
++    var b: Box = .{};
++    const r: Request = .{ .prompt = &prompt, .max_tokens = 4 };
++    try host.engine().submit(1, &r, b.sink());
++    _ = api.Rounds.Test.step(&host);
++    host.lock();
++    host.unlock();
++    const q = ledger.read().requests.?;
++    try std.testing.expectEqual(@as(?u64, null), q.prefill_sched_done); // pieces ran, but this planner reports none
++    try std.testing.expectEqual(@as(?u64, 3), pl.done); // (the round did schedule rows)
++}
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -35,6 +35,9 @@
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+     /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
+     pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, max_tokens: u32, submitted_s: f64 };
++    /// Scheduled prefill progress over the planner's workset: prompt tokens scheduled so far (each prefilling
++    /// request's last piece end) and its prompt tokens. Scheduled, not computed: it leads the backend's fill.
++    pub const Progress = struct { done: u64, total: u64 };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -52,6 +55,9 @@
+         left: *const fn (ctx: *anyopaque, key: usize) void,
+         /// After the round: the pieces' seconds and the decode round's (finals included).
+         after: *const fn (ctx: *anyopaque, piece_s: f64, decode_s: f64) void,
++        /// Scheduled prefill progress for the load ledger; null: this planner reports none. The host calls it
++        /// under the host mutex, on any thread: read only state safe there (the family keeps atomics).
++        progress: ?*const fn (ctx: *anyopaque) ?Progress = null,
+     };
+ };
+ 
+--- a/zig/src/core/load_ledger.zig
++++ b/zig/src/core/load_ledger.zig
+@@ -30,6 +30,11 @@
+     paused: u32 = 0,
+     prefill_total: ?u64 = 0,
+     prefill_processed: ?u64 = 0,
++    /// The round planner's scheduled prefill progress over the foreground workset (null: no planner reports it,
++    /// or nothing prefilling). `done` sums each prefilling request's last piece end, `total` its prompt tokens:
++    /// scheduled offsets, not computed tokens: `done` leads the backend's fill by up to one round's pieces.
++    prefill_sched_done: ?u64 = null,
++    prefill_sched_total: ?u64 = null,
+     workset_revision: u64 = 0,
+     /// The queued requests by their stored wait reason: they sum to `waiting`.
+     waiting_by_reason: [reasons.waits]u32 = @splat(0),
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -346,6 +346,9 @@
+     }
+ };
+ 
++/// Scheduled prefill progress over the sequences still prefilling (Planner.prefillProgress).
++pub const Progress = struct { done: u64, total: u64 };
++
+ pub const Planner = struct {
+     gpa: std.mem.Allocator,
+     s: Settings,
+@@ -373,6 +376,20 @@
+         return p.find(key);
+     }
+ 
++    /// Scheduled prefill progress over the sequences still prefilling: prompt tokens scheduled so far (each one's
++    /// last planned piece end, advanced at plan time) and their prompt tokens. Null when none prefill. The load
++    /// ledger's prefill gauge reads this on paths whose backend never advances `fill_at` (CUDA's pieces path).
++    pub fn prefillProgress(p: *const Planner) ?Progress {
++        var done: u64 = 0;
++        var total: u64 = 0;
++        for (p.seqs.items) |x| if (!x.decoding) {
++            done += x.done;
++            total += x.n;
++        };
++        if (total == 0) return null;
++        return .{ .done = done, .total = total };
++    }
++
+     /// The rows admission prices a prompt's transient at: the smallest adaptive step, else `rows`.
+     fn priceRows(p: *const Planner) u64 {
+         const a = p.s.adapt orelse return p.s.rows;
+@@ -743,3 +760,28 @@
+     try p.plan(null, &out, &finals);
+     try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 848, .end = 1360, .save = false }}, out.items);
+ }
++
++test "scheduled prefill progress: the piece offsets summed over the sequences still prefilling" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 32, .sessions = false });
++    defer p.deinit();
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 100, .submitted = 1, .done = 0, .save_at = null });
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 60, .submitted = 2, .done = 12, .cached = 12, .save_at = null });
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    // before any piece runs: the restored prefix already counts as scheduled, both prompts count toward the total
++    try std.testing.expectEqual(@as(?Progress, .{ .done = 12, .total = 160 }), p.prefillProgress());
++    try p.plan(null, &out, &finals); // the 32-row round: 20 rows on the shorter prompt, one grid step on the other
++    try std.testing.expectEqual(@as(?Progress, .{ .done = 48, .total = 160 }), p.prefillProgress());
++    try p.plan(null, &out, &finals); // the shorter prompt's rows are in: it decodes and leaves the gauge
++    try std.testing.expectEqual(@as(?Progress, .{ .done = 32, .total = 100 }), p.prefillProgress());
++    // the last prompt runs to the end: the bar moves every round it has a piece, and leaves with the last one
++    var guard: usize = 0;
++    while (p.prefillProgress()) |before| : (guard += 1) {
++        try std.testing.expect(guard < 100); // the pieces cannot take more rounds than the prompt has grid steps
++        try p.plan(null, &out, &finals);
++        if (p.prefillProgress()) |after| try std.testing.expect(after.done > before.done);
++    }
++    try std.testing.expectEqual(@as(?Progress, null), p.prefillProgress());
++}
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -30,6 +30,10 @@
+     want: u32 = 0,
+     /// this admission pass's refusal words (the lane host sends them after the pass; reset when the next begins)
+     said: std.heap.ArenaAllocator,
++    /// the round's scheduled prefill progress (kv/sched.zig prefillProgress), stored by the engine thread at
++    /// each plan and read by the ledger publisher on any thread: the CUDA pieces path's moving prefill gauge
++    sched_done: std.atomic.Value(u64) = .init(0),
++    sched_total: std.atomic.Value(u64) = .init(0),
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, gt: *target.GpuTarget, s: sched.Settings) SchedHost {
+         return .{ .gpa = gpa, .io = io, .p = sched.Planner.init(gpa, s), .gt = gt, .said = .init(gpa) };
+@@ -58,7 +62,7 @@
+     }
+ 
+     pub fn rounds(h: *SchedHost) api.Rounds {
+-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
++        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .progress = progress } };
+     }
+ 
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+@@ -191,6 +195,15 @@
+         const h = self(ctx);
+         h.admits.clearRetainingCapacity(); // admitted streams that never began left through `left`
+         try h.p.plan(h.memory(), &h.pieces, &h.finals);
++        // the round's scheduled prefill progress, for the ledger's gauge: stored here (the engine thread),
++        // read by `progress` on the publishing thread; the pieces' ends are the offsets the log lines report
++        if (h.p.prefillProgress()) |pr| {
++            h.sched_done.store(pr.done, .monotonic);
++            h.sched_total.store(pr.total, .monotonic);
++        } else {
++            h.sched_done.store(0, .monotonic);
++            h.sched_total.store(0, .monotonic);
++        }
+         pieces.clearRetainingCapacity();
+         finals.clearRetainingCapacity();
+         for (h.pieces.items) |x| try pieces.append(h.gpa, .{ .key = x.key, .start = x.start, .end = x.end, .save = x.save, .run = x.run });
+@@ -198,6 +211,15 @@
+         h.logPrefill();
+     }
+ 
++    /// The load ledger's scheduled prefill progress: the last plan's piece offsets (null: nothing prefilling).
++    /// Reads only the atomics, so the host may call it under the host mutex on any thread.
++    fn progress(ctx: *anyopaque) ?api.Rounds.Progress {
++        const h = self(ctx);
++        const total = h.sched_total.load(.monotonic);
++        if (total == 0) return null;
++        return .{ .done = h.sched_done.load(.monotonic), .total = total };
++    }
++
+     fn left(ctx: *anyopaque, key: usize) void {
+         const h = self(ctx);
+         _ = h.admits.remove(key);
+--- a/zig/src/server/load_metrics.zig
++++ b/zig/src/server/load_metrics.zig
+@@ -53,6 +53,8 @@
+         try w.print("{s}stream_states{{state=\"paused\"}} {d}\n", .{ prefix, r.paused });
+         if (r.prefill_total) |total| try gauge(w, "prefill_total_tokens", "gauge", "Logical prompt tokens in the reported foreground workset.", total);
+         if (r.prefill_processed) |processed| try gauge(w, "prefill_processed_tokens", "gauge", "Logical prompt tokens processed in the reported foreground workset.", processed);
++        if (r.prefill_sched_total) |total| try gauge(w, "prefill_sched_total_tokens", "gauge", "Prompt tokens of the foreground requests the round planner is prefilling now. SCHEDULED offsets, not computed tokens: this leads prefill_processed_tokens by up to one round's pieces, and it exists where a backend reports no fill (CUDA's pieces path). Absent when no round planner reports or none prefill.", total);
++        if (r.prefill_sched_done) |done| try gauge(w, "prefill_sched_done_tokens", "gauge", "Prompt tokens scheduled so far across those requests: the piece offsets the prefill log lines report. SCHEDULED, not computed; see prefill_sched_total_tokens.", done);
+         try gauge(w, "prefill_workset_revision", "counter", "Revision of the foreground workset composition.", r.workset_revision);
+         try gauge(w, "restore_fallbacks_total", "counter", "Requests whose saved prefix could not be restored: they prefilled from zero and were served.", r.restore_fallbacks);
+         try gauge(w, "waiting_prompt_tokens", "gauge", "Prompt tokens of the queued requests, before any kept prefix restores part of them.", r.waiting_prompt_tokens);
+@@ -155,6 +157,8 @@
+         const progress = try json.newObject(a);
+         try progress.put(a, "total_tokens", if (r.prefill_total) |n| try json.intValue(a, n) else .null);
+         try progress.put(a, "processed_tokens", if (r.prefill_processed) |n| try json.intValue(a, n) else .null);
++        try progress.put(a, "sched_done_tokens", if (r.prefill_sched_done) |n| try json.intValue(a, n) else .null);
++        try progress.put(a, "sched_total_tokens", if (r.prefill_sched_total) |n| try json.intValue(a, n) else .null);
+         try progress.put(a, "left_tokens", if (r.filling_left) |n| try json.intValue(a, n) else .null);
+         try progress.put(a, "workset_revision", try json.intValue(a, r.workset_revision));
+         try o.put(a, "prefill_progress", .{ .object = progress });
+--- a/zig/src/server/load_metrics_test.zig
++++ b/zig/src/server/load_metrics_test.zig
+@@ -162,3 +162,35 @@
+     }
+     try std.testing.expect(help and gauge_type and sample);
+ }
++
++test "scheduled prefill progress exports its own gauges and load keys, and stays out when absent" {
++    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out.deinit();
++    var s = snapshot(false);
++    // the CUDA pieces path's shape: the computed fill is unknown, the scheduler's offsets move
++    s.requests = .{ .running = 1, .filling_left = null, .fill_unknown = true, .prefill_total = null, .prefill_processed = null, .prefill_sched_done = 3072, .prefill_sched_total = 8192 };
++    try load_metrics.render(&out.writer, s, id);
++    const body = out.written();
++    try once(body);
++    try std.testing.expect(has(body, "tensorfold:prefill_sched_done_tokens 3072\n"));
++    try std.testing.expect(has(body, "tensorfold:prefill_sched_total_tokens 8192\n"));
++    // the computed gauges keep their own meaning: the scheduler's numbers never stand in for them
++    try std.testing.expect(!has(body, "# TYPE tensorfold:prefill_processed_tokens"));
++    try std.testing.expect(!has(body, "# TYPE tensorfold:prefill_total_tokens"));
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const live = try loadBody(a, s);
++    try std.testing.expect(has(live, "\"sched_done_tokens\":3072"));
++    try std.testing.expect(has(live, "\"sched_total_tokens\":8192"));
++    // a host that reports none: the load keys are null, the gauges absent
++    var s2 = snapshot(false);
++    s2.requests = .{ .running = 1, .prefill_total = null, .prefill_processed = null };
++    const idle = try loadBody(a, s2);
++    try std.testing.expect(has(idle, "\"sched_done_tokens\":null"));
++    try std.testing.expect(has(idle, "\"sched_total_tokens\":null"));
++    var out2: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out2.deinit();
++    try load_metrics.render(&out2.writer, s2, id);
++    try std.testing.expect(!has(out2.written(), "prefill_sched_"));
++}
