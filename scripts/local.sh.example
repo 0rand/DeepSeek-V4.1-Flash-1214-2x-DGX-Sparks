@@ -12,6 +12,10 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
+# MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
+# ROCE_EXT_VERBS=1               # 0111 RoCE thread-domain extended verbs (0 restores legacy locked verbs)
+# ROCE_INLINE=924                # 0111 negotiated RC inline write limit in bytes
+# L2PF_SKIP_IX=1                 # 0112 omit unused ix_wq_b from site .x L2PF when short-context indexer skip is active
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0

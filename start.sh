@@ -211,6 +211,9 @@ done
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
+[[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
+[[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
+[[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
 nccl_extra_collect
 check_workers
 need_workers

@@ -94,7 +94,7 @@ _POOL_TOKENS_DEFAULTED=0
 [[ -n "${POOL_TOKENS:-}" ]] || _POOL_TOKENS_DEFAULTED=1
 POOL_TOKENS="${POOL_TOKENS:-1572864}"
 PARALLEL="${PARALLEL:-4}"
-MAX_TOKENS="${MAX_TOKENS:-32768}"
+MAX_TOKENS="${MAX_TOKENS:-262144}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
 # 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
@@ -590,6 +590,9 @@ dsv41_engine_env() {
   [[ -z "${DRAFT_BETA_TAIL:-${TF_DSV41_DRAFT_BETA_TAIL:-}}" ]] || _out+=("TF_DSV41_DRAFT_BETA_TAIL=${DRAFT_BETA_TAIL:-$TF_DSV41_DRAFT_BETA_TAIL}")
   [[ -z "${ROCE_CPU:-${TF_TP_ROCE_CPU:-}}" ]] || _out+=("TF_TP_ROCE_CPU=${ROCE_CPU:-$TF_TP_ROCE_CPU}")
   [[ -z "${ROCE_BLOCKS:-${TF_TP_ROCE_BLOCKS:-}}" ]] || _out+=("TF_TP_ROCE_BLOCKS=${ROCE_BLOCKS:-$TF_TP_ROCE_BLOCKS}")
+  [[ -z "${ROCE_EXT_VERBS:-${TF_TP_ROCE_EXT_VERBS:-}}" ]] || _out+=("TF_TP_ROCE_EXT_VERBS=${ROCE_EXT_VERBS:-$TF_TP_ROCE_EXT_VERBS}")
+  [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
+  [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
 }
 
 # Compatibility stubs for stop.sh (formerly scripts/port.sh)
