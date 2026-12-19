@@ -10,3 +10,7 @@ runs/
 # local benchmark database, never a repo artifact
 data/
 *.sqlite
+
+# machine-local config variants (saved base + experimental)
+scripts/local.sh.base
+scripts/local.sh.experimental
