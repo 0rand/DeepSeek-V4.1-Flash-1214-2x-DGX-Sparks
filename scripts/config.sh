@@ -125,6 +125,10 @@ SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# 0 disables the NVMe session tier entirely: TF_DSV41_SESSION_DISK is then not set,
+# the engine opens no disk tier, and an evicted RAM entry is dropped instead of parked.
+# Same shape as sushi --prefix-cache-disk 0|off. The RAM tier (SESSION_RAM_MIB) stays.
+SESSION_DISK="${SESSION_DISK:-1}"
 # Minimum tokens for an entry to be worth spilling (accepts(pos) = pos >= min_tokens).
 # A floor, not a cadence: spill is eviction-driven (SESSION_RAM_MIB); this only decides
 # whether an evicted entry is parked or dropped.
@@ -460,7 +464,6 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
-    "TF_DSV41_SESSION_DISK=/sessions"
     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
     "TF_DSV41_SESSION_DISK_MIN=$SESSION_DISK_MIN"
     "TF_DSV41_SESSION_DELTA=$SESSION_DELTA"
@@ -520,6 +523,7 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  [[ "$SESSION_DISK" != 1 ]] || _out+=("TF_DSV41_SESSION_DISK=/sessions")
   [[ -z "${TF_DSV41_BOOT_MEASURED:-}" ]] || _out+=("TF_DSV41_BOOT_MEASURED=$TF_DSV41_BOOT_MEASURED")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
