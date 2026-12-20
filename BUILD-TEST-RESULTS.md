@@ -10,7 +10,7 @@ Image digest: `sha256:8e024bd5147a368b1490a466524053788f075791afc2533746a8b369bf
 
 - Two DGX Sparks, TP=2, `KV_SPLIT=1`, `PARALLEL=8`.
 - Active pool: `POOL_TOKENS=8388608` (8M split).
-- Active SSD floor: `SESSION_DISK_MIN=16384`.
+- Active SSD floor: `SESSION_DISK_MIN=1024` — `config.sh` hardcoded it; the `SESSION_DISK_MIN=16384` in `local.sh` was never wired through.
 - Default reclaim transport: `ENGINE_NCCL_TRIM=1`; both ranks logged `NCCL_PROTO=Simple` and `NET/IB (8 connections)`.
 - Vision sidecar on the worker: `VISION_ON_WORKER=1`, `VISION_WARMUP=1`, `VISION_PRELOAD=0`, `--idle-unload-s 60`.
 - Rollback branch: `backup/pre-v152-merge-f77a239`.

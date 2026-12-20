@@ -51,7 +51,7 @@ Measured on our two DGX Sparks, 2026-12-20 — full report:
   fresh `TF_REF` replay **123/123, 0 rejects**; env rule tuple **`{125, 76, 45, 56}`**
   unchanged.
 - **Config under test:** `KV_SPLIT=1`, `PARALLEL=8`, `POOL_TOKENS=8388608` (8M split),
-  `SESSION_DISK_MIN=16384`, `ENGINE_NCCL_TRIM=1` (`NCCL_PROTO=Simple`, 8 connections),
+  `SESSION_DISK_MIN=1024`, `ENGINE_NCCL_TRIM=1` (`NCCL_PROTO=Simple`, 8 connections),
   vision sidecar on the worker with `VISION_PRELOAD=0` and `--idle-unload-s 60`.
 - **Memory reclaim measured:** the v1.5.2 4M default-trim boot reported **7.0 / 6.9 GiB**
   available vs **3.25 / 2.51 GiB** on the v1.5.0 4M boot — **+3.75 / +4.39 GiB**.

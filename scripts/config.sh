@@ -125,6 +125,12 @@ SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# Minimum tokens for an entry to be worth spilling (accepts(pos) = pos >= min_tokens).
+# A floor, not a cadence: spill is eviction-driven (SESSION_RAM_MIB); this only decides
+# whether an evicted entry is parked or dropped.
+SESSION_DISK_MIN="${SESSION_DISK_MIN:-1024}"
+# 0081: write a newer turn as a delta on the file its leading pages came from
+SESSION_DELTA="${SESSION_DELTA:-0}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
@@ -456,7 +462,8 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
     "TF_DSV41_SESSION_DISK=/sessions"
     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
-    "TF_DSV41_SESSION_DISK_MIN=1024"
+    "TF_DSV41_SESSION_DISK_MIN=$SESSION_DISK_MIN"
+    "TF_DSV41_SESSION_DELTA=$SESSION_DELTA"
     "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
     "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
     "TF_SSE_PACE=$SSE_PACE"
