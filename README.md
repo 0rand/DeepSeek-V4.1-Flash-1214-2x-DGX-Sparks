@@ -11,11 +11,11 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0113`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0118`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 112 CUDA/Zig patches (`zig/patches-upstream/0001`–`0113`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0), plus our 6-patch telemetry layer (`9001`-`9006`) applied on top (118 patches total).
-- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.2–6.3 GiB` free RAM per Spark after load (including GPU vision sidecar).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 117 CUDA/Zig patches (`zig/patches-upstream/0001`–`0118`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0), plus our 6-patch telemetry layer (`9001`-`9006`) applied on top (**123 patches total**).
+- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving **`~7.8–11.5 GiB` free RAM per Spark after load** in upstream's v1.5.2 measurements (including GPU vision sidecar, with `v1.5.2` memory reclaim defaults; measure our Sparks separately).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
 
@@ -81,7 +81,7 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 
 ## Requirements
 
-- **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~4.4 GiB FP8 KV pool per Spark (~6.2 GiB free RAM after load).
+- **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~2.62 GiB FP8 KV pool per Spark (`~7.8–11.5 GiB` free RAM after load with `v1.5.2` defaults).
 - **Matched GPU clocks** on both Sparks (`nvidia-smi -lgc 0,2200`).
 - **Direct ConnectX-7 QSFP link** with IPv4 addresses on both PCIe twin interfaces (dual-rail RoCEv2, GID 3).
 - **Key-based SSH** from head (`spark5`) to worker (`spark6`), Docker with NVIDIA Container Toolkit on both, and local NVMe storage for weights + packed Engram shards on both Sparks.
@@ -100,7 +100,7 @@ cp scripts/local.sh.example scripts/local.sh
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-./scripts/prepare.sh   # builds Docker image (0001-0113 + 9001-9006; 118 patches total), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0118 + 9001-9006; 123 patches total), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 
 # Or serve the DERISKED EXL3 variant (reuses the same packed Engram shards):
@@ -130,6 +130,47 @@ does not identify which part of the vision path caused it.
 
 ---
 
+## Updating to v1.5.2 (Memory Reclaim Defaults)
+
+All five `v1.5.2` engine memory reclaim fixes and the `#284` vision streaming/lazy-load fix are **enabled by default** and require **no Docker/Zig image rebuild** and **no `scripts/local.sh` edits** (reclaiming **`~3.5–5.2 GiB` per Spark** / `~7–10 GiB` cluster-wide with zero quality or speed loss).
+
+### 1. Pull and restart
+
+```bash
+cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+git pull
+./start.sh restart
+```
+
+> **Note:** If you are upgrading from **before `v1.5.1`** (older patches than `0118`), `./start.sh restart` will automatically trigger `./scripts/prepare.sh` to rebuild the engine image. If you are already on `v1.5.1`, `./start.sh restart` skips the build completely and only restarts both containers + the vision sidecar.
+
+### 2. Check `scripts/local.sh` for conflicting overrides (if any)
+
+If you previously added manual overrides in `scripts/local.sh`, make sure none of these disable the new defaults:
+
+- `ENGINE_NCCL_TRIM=0` (default `1` — caps NCCL from 128 to 8 NET/IB connections, saving `~1.13 GiB` shmem/Spark)
+- `ENGINE_MALLOC_TUNING=0` (default `1` — returns `~1.4 GiB` of temporary boot heap back to Linux on both ranks)
+- `ARENA=0` / `TF_DSV41_ARENA=0` (default `pack` — packs `~3,090` permanent boot GPU buffers into 1 contiguous mapping)
+- `EX_STACKS=0` / `TF_DSV41_EX_STACKS=0` (default `1` — reads 258 expert `suh`/`svh` stacks in place, saving `0.55 GiB` GPU RAM/Spark)
+- `STREAM_LAZY=0` / `TF_DSV41_STREAM_LAZY=0` (default `1` — releases `256 MiB` 1M-context stream top-k scratch when not streaming long prefills)
+- Explicit `NCCL_MAX_NCHANNELS`, `NCCL_BUFFSIZE`, or `NCCL_PROTO` in your shell/`local.sh` override the corresponding `ENGINE_NCCL_TRIM` default cleanly.
+
+### 3. Verify all fixes are active after restart
+
+```bash
+docker logs dsv41-1017-exl3-tf 2>&1 | grep -E "NCCL transport|expert stacks|device arena:|boot growth"
+```
+
+Expected output on each rank:
+- `NCCL transport ... NET/IB (8 connections)` *(was `128 connections`)*
+- `expert stacks (TF_DSV41_EX_STACKS): 258 stacks read in place, 0.55 GiB not allocated`
+- `device arena: ... 3090 boot buffers packed, ... in 1 mapping(s)`
+- `boot growth ... worst serving point` *(~`+2.3 GiB` higher `MemAvailable` per Spark vs `v1.5.1`)*
+
+To opt out of any individual fix for A/B debugging, set its variable to `0` in `scripts/local.sh` (e.g. `ENGINE_NCCL_TRIM=0` or `ARENA=0`) and run `./start.sh restart`.
+
+---
+
 ## Main Settings
 
 Settings load in order: environment → `scripts/local.sh` → `.env` → defaults in [`scripts/config.sh`](scripts/config.sh).
@@ -149,7 +190,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `VISION_WARMUP` | `0` | `1` encodes one synthetic 640×480 image before listening so the engine's startup memory check sees first-use RSS (allow extra time in `VISION_WAIT`) |
 | `VISION_MALLOC_TUNING` | `1` | `1` (default) passes glibc `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072` to the vision sidecar only to reduce retained host memory (`0` disables) |
 | `VISION_EMBED_CACHE_MIB` | `0` | Opt-in bounded CPU LRU embedding cache in `vision_encoder.py` (`0`–`4096` MiB of BF16 payloads; `0` disables; cleared on idle unload; retained across requests in sidecar process memory) |
-| `VISION_IDLE_UNLOAD_S` | `0` | Opt-in idle timeout in seconds (`0`–`999999`) before `vision_encoder.py` unloads vision weights (`0` keeps weights resident; forwarded as `--idle-unload-s`) |
+| `VISION_IDLE_UNLOAD_S` | `0` (`60` on worker) | Idle timeout in seconds (`0`–`999999`) before `vision_encoder.py` unloads vision weights (`60` by default when `VISION_ON_WORKER=1`, `0` on head; nonzero also skips startup `VISION_PRELOAD` so weights stay off the host during boot; forwarded as `--idle-unload-s`) |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
@@ -164,6 +205,11 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `GRAPH_FLOOR_GIB`, `PF_WS_FLOOR_GIB` | `3.5` / `3.0` | Minimum available memory for new CUDA graph captures (`max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125)`) and projected remaining memory for optional 4K/TBO workspace allocations (`max(3.0, FLOOR_HARD_GIB)`); other serving allocations can still reduce available memory below these thresholds |
 | `GRAPHS_MAX`, `PROGRAMS_MAX`, `DRAFT_GRAPHS_MAX` | `24` / `64` / unset (`64`) | Per-cache limits on CUDA row/decode graph keys (`24` keys = up to `48` split graphs; `0` disables), host program arenas (`64`; `0` unlimited), and optional DSpark draft graphs (`0` disables) |
 | `POST_BOOT_GIB` | unset (`0`) | Optional reserve (`TF_DSV41_POST_BOOT_GIB`) for post-boot memory growth (CUDA graphs, host programs, Engram cache, held sessions); checked in the post-boot admission check (`idle - POST_BOOT_GIB - SERVE_DIP_GIB >= FLOOR_HARD_GIB`) |
+| `ENGINE_NCCL_TRIM` | `1` | `1` (default) caps NCCL from 128 to 8 NET/IB connections (`NCCL_MAX_NCHANNELS=4`, `NCCL_BUFFSIZE=2097152`, and `NCCL_PROTO=Simple` under `COMM_BACKEND=roce`), reclaiming `~1.13 GiB` shmem/Spark (`0` disables; explicit `NCCL_*` env vars override) |
+| `ENGINE_MALLOC_TUNING` | `1` | `1` (default) passes glibc `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072` to both engine containers so `~1.4 GiB` of boot weight/RoPE scratch returns to Linux (`0` disables) |
+| `ARENA` | `pack` | `TF_DSV41_ARENA=pack` (default) packs all permanent boot GPU buffers into 1 contiguous mapping (`0.9–2.1 MiB` slack); set `0` to disable |
+| `EX_STACKS` | `1` | `TF_DSV41_EX_STACKS=1` (default) reads 258 routed+shared expert `suh`/`svh` stacks in place, saving `0.55 GiB` GPU RAM/Spark (`0` disables) |
+| `STREAM_LAZY` | `1` | `TF_DSV41_STREAM_LAZY=1` (default) allocates the `256 MiB` 1M-context stream top-k scratch only while streaming prefills run and releases it afterward (`0` disables) |
 | `SPARK_ATTIC`, `SPARK_ATTIC_MIB` | `auto`, `auto` | Optional [spark-attic](https://github.com/bertholomus/spark-attic) GB10 display carveout (`auto` borrows unused display memory per rank whenever `atticd` is ready; `1` requires it on both ranks; `0` disables it) |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 | `TF_METRICS_HOST`, `TF_METRICS_PORT` | `127.0.0.1`, `8101` | Rank-1 follower metrics listener inside the worker container; `0` disables it |
@@ -221,8 +267,9 @@ Example:
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
 - **Repeated sentence markers in replies** ([#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173), [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210)) — on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2` (or with `--distinct`, `--stream`, `--tool --thinking --tokens 512`). Validates tool calls locally without executing them.
+- **`start.sh`: `dsv41-vision` exits with `RuntimeError: No CUDA GPUs are available`** ([#256](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/256)) — Docker did not pass the GPU through to the sidecar container (on the head, or on the worker when `VISION_ON_WORKER=1`). Verify host `nvidia-smi`, then test passthrough inside Docker with `docker run --rm --gpus all "$IMAGE" nvidia-smi` on that Spark. After an NVIDIA driver or Docker update, reboot if host `nvidia-smi` reports a driver/library version mismatch, or refresh the NVIDIA Container Toolkit (`sudo nvidia-ctk runtime configure --runtime=docker && sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml && sudo systemctl restart docker`).
 - **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - POST_BOOT_GIB - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit (for example with a desktop session on the head), lower `POOL_TOKENS` (e.g. `1048576`) or set `VISION_ON_WORKER=1` in `scripts/local.sh`. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate.
-- **Server exits after ~20–40 minutes of traffic (even with lower `CONTEXT`)** — check `~/.cache/dsv41-tensorfold/logs/memguard.log` on **both** Sparks (a common signature is exit `137` on one rank followed by fail-fast exit `70` on its peer, though neither code uniquely identifies `memguard`) and `journalctl -k -n 40`. Lowering `CONTEXT` alone does not shrink `POOL_TOKENS` (`1572864` = `2.62 GiB/rank`). On tight hosts (no `spark-attic` or desktop services running), lower `POOL_TOKENS` (e.g. `1048576` or `786432`), move vision to the worker (`VISION_ON_WORKER=1`) or cap `VISION_MAX_IMAGES=32`, and keep the runtime defaults (`GRAPH_FLOOR_GIB=3.5`, `GRAPHS_MAX=24`, `PROGRAMS_MAX=64`, `VISION_MALLOC_TUNING=1`). If `memguard.log` is clean and a node hard-reboots under sustained prefill at `2,200 MHz`, inspect SoC/GPU temperatures and cooling; users have reported `1,700–1,800 MHz` (`nvidia-smi -lgc 0,1800`) as a useful thermal mitigation. These script/sidecar defaults require only `./start.sh restart` (no Docker image rebuild).
+- **Server exits after ~20–40 minutes of traffic (even with lower `CONTEXT`)** — check `~/.cache/dsv41-tensorfold/logs/memguard.log` on **both** Sparks (a common signature is exit `137` on one rank followed by fail-fast exit `70` on its peer, though neither code uniquely identifies `memguard`) and `journalctl -k -n 40`. Lowering `CONTEXT` alone does not shrink `POOL_TOKENS` (`1572864` = `2.62 GiB/rank`). On tight hosts (no `spark-attic` or desktop services running), lower `POOL_TOKENS` (e.g. `1048576` or `786432`), move vision to the worker (`VISION_ON_WORKER=1`, which defaults `VISION_IDLE_UNLOAD_S=60` and skips startup preload) or set `VISION_IDLE_UNLOAD_S=60` on the head / cap `VISION_MAX_IMAGES=32`, and keep the runtime defaults (`GRAPH_FLOOR_GIB=3.5`, `GRAPHS_MAX=24`, `PROGRAMS_MAX=64`, `VISION_MALLOC_TUNING=1`). If `memguard.log` is clean and a node hard-reboots under sustained prefill at `2,200 MHz`, inspect SoC/GPU temperatures and cooling; users have reported `1,700–1,800 MHz` (`nvidia-smi -lgc 0,1800`) as a useful thermal mitigation. These script/sidecar defaults require only `./start.sh restart` (no Docker image rebuild).
 
 ---
 
@@ -239,7 +286,7 @@ scripts/fleet-doctor.py      2-Spark live health, RoCE, thermal, and image/env p
 scripts/weights-integrity.py fast/full SHA-256 manifest generator and verifier across both Sparks
 scripts/hang-capture.sh      two-node hang diagnostic bundle collector
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/        patches 0001-0113 upstream + 9001-9006 telemetry (118 total), onto ashhart/TensorFold @ 83b5b7f1
+zig/patches-upstream/        patches 0001-0118 upstream + 9001-9006 telemetry (123 total), onto ashhart/TensorFold @ 83b5b7f1
 observability/               Prometheus scrape config, recording/alert rules, optional collectors
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar + metrics + truncated-JPEG recovery
 tools/                       canonical checklib/exact/spill/KV selftest, bench.py, validate.py, smoke.py, exact.py, needle.py

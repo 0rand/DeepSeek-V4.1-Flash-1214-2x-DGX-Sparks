@@ -11,7 +11,7 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 83b5b7f186570f74066f31454b43f499d54a8628)
   Copyright 2026 TensorFold contributors. Apache License, Version 2.0. TensorFold's NOTICE reads: "TensorFold /
   Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0113 (Apache-2.0; code
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0118 (Apache-2.0; code
   modified and quoted as diff context stays under its authors' license).
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)

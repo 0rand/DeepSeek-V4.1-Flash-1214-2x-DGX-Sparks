@@ -1,16 +1,33 @@
 # Changelog
 
-## 2026-12-19 (fork: upstream v1.4.6 merge)
+## 2026-12-20 (v1.5.2)
 
-- Merged upstream v1.4.6 (`924e81c`, `fc5cc7f`) into the fork. No new engine patches: upstream is still
-  `0001`–`0110` (with the known `0089` gap, 109 files), so the telemetry layer `9001`–`9005` was replayed
-  unchanged and the `env_validate_test.zig` rule-count tuple (`{124, 76, 45, 56}`) is unchanged.
-- Union resolutions: `start.sh` keeps the telemetry metrics args/mounts and `VISION_LAUNCHED`/`HEAD_LAUNCHED`
-  cleanup on top of upstream's `--idle-unload-s` sidecar args and `HEAD_CID` foreground handoff;
-  `scripts/config.sh` keeps the `eff_images`/`eff_bias_vl` vision gate alongside upstream's
-  `resolve_runtime_floors`; `tools/vision/vision_encoder.py` ports the metrics listener, `begin`/`finish`
-  accounting and `sample_memory` into upstream's segmented `handle_frame`/`send_reply` framing and
-  lock-guarded monotonic idle timer (`maybe_unload_idle`).
+Root-caused and eliminated `~3.5–5.2 GiB` per Spark (`~7–10 GiB` cluster-wide) of avoidable engine host/GPU memory overhead with **zero Docker/Zig image rebuild**, **100% lossless greedy parity (`6/6` exact SHA-256 hashes)**, and **zero speed regression** (`+7.1%` faster at 128K needle prefill), plus fixed vision lazy-load OOM and `VISION_ON_WORKER=1` memory pressure ([#284](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/284)).
+
+- **Engine memory reclaim defaults (`scripts/config.sh`, `start.sh`, `scripts/local.sh.example`, `scripts/test_vision_malloc.py`):**
+  - **`ENGINE_NCCL_TRIM=1` (default, opt-out `0`):** Caps NCCL from `128` NET/IB connections (`1,177 MiB` of `/dev/zero` shmem + IB QP/MR slab per Spark) to `8` (`NCCL_MAX_NCHANNELS=4`, `NCCL_BUFFSIZE=2097152`, and `NCCL_PROTO=Simple` when `COMM_BACKEND=roce`, since RoCE already handles all decode and `<= 1 MiB` collectives). Reclaims **`~1.13 GiB` shmem per Spark**; explicit `NCCL_*` overrides take precedence without duplication.
+  - **`ENGINE_MALLOC_TUNING=1` (default, opt-out `0`):** Sets `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, and `MALLOC_TRIM_THRESHOLD_=131072` on both engine containers so temporary weight-loading and `rope.bin` reads return immediately via `munmap()` instead of stranding `~1.4 GiB` in `[heap]` and 20+ 64 MiB glibc thread arenas.
+  - **`ARENA=pack` (`TF_DSV41_ARENA=pack`, default, opt-out `0`):** Packs all `~3,090` permanent boot GPU buffers into `1` contiguous mapping (`0.9–2.1 MiB` slack) instead of thousands of individual 2 MiB-rounded `cuMemAlloc` calls.
+  - **`EX_STACKS=1` (`TF_DSV41_EX_STACKS=1`, default, opt-out `0`):** Uploads routed and shared expert `suh`/`svh` adjacent so `258` expert stacks are read in place (**`0.55 GiB` GPU RAM saved per Spark**).
+  - **`STREAM_LAZY=1` (`TF_DSV41_STREAM_LAZY=1`, default, opt-out `0`):** Allocates the `256 MiB` 1M-context stream top-k scratch only while streaming prefills run and releases it immediately afterward.
+- **Vision worker memory & lazy-load OOM fix (`tools/vision/vision_encoder.py`, `scripts/config.sh`, `start.sh`, [#284](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/284)):**
+  - Streams vision tensors from the `5.42 GiB` safetensors shard directly into pre-allocated GPU parameters with strict key/shape checks, drops shard page cache via `posix_fadvise(POSIX_FADV_DONTNEED)`, and frees CPU/CUDA staging caches — fixing first-request lazy-load CUDA OOM when `VISION_PRELOAD=0` and saving `~800 MiB` RAM even with `VISION_PRELOAD=1`.
+  - Defaults `VISION_IDLE_UNLOAD_S=60` when `VISION_ON_WORKER=1` (and sets `VISION_PRELOAD=0` whenever `VISION_IDLE_UNLOAD_S > 0`).
+- **Verification (`spark5` + `spark6`, `v1.5.1` → `v1.5.2`):**
+  - `spark5` (rank 0) boot `MemAvailable`: `5.50 → 7.84 GiB` (`+2.34 GiB`, worst serving point `3.50 → 5.84 GiB`, swap `-2.93 GiB`, zero floor warnings); `6.70 GiB` available even after 128K needle + full multi-slot decode.
+  - `spark6` (rank 1) boot `MemAvailable`: `9.19 → 11.53 GiB` (`+2.34 GiB` at boot, `10.67 GiB` after 128K + full load); `tf-dsv41` host RSS `4.45 → 2.06 GiB` (`-2.39 GiB`); active CUDA memory `104.92 → 104.06 GiB` (`-0.86 GiB`).
+  - `6/6` exact greedy SHA-256 hash matches; `32K` prefill `2864 tok/s` (`0%` diff); `128K` needle `1/1 CORRECT` at `2667.3 tok/s` (`45.97s` vs `49.26s`, `+7.1%`); `vision_order.py` `22/22 PASS`; `161/161` script unit tests pass.
+
+## 2026-12-19 (v1.5.1)
+
+Live-reproduced and fixed six real bugs from open issues and community PRs, verified 100% lossless (`6/6` exact greedy SHA-256 hash parity vs `v1.4.6` and `v1.5.0`) on `spark5` + `spark6`.
+
+- **Patch `0114`** (PR [#277](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/277), fixes [#272](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/272), by `@lxman`): Keep offered tools in the rendered prompt on `tool_choice: "none"` (OpenAI Chat, `/tokenize`, Anthropic Messages, Responses) while keeping reply-time tool calls forbidden — live verified `cached=0` (`1.25s`) → `cached=3,120/3,145` (`0.45s`, `tool_calls=None`).
+- **Patch `0115`** (fixes [#265](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/265), by `@jds1-ai`): Preserve a grid-aligned pre-image text snapshot at `text_end` across whole-prefill (`target.zig`) and piece-prefill (`vision_pieces.zig`) for both `SESSION_MARKS=0` and `=1` with `r.gap=512` RAM-safe deduplication and warm-resume guard — live verified image swap `cached=0` (`1.47s`) → `cached=3,008/3,211` (`0.80s`) with zero cross-image leakage (`vision_order.py` `22/22 PASS`).
+- **Patch `0116`** (PR [#273](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/273), fixes [#266](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/266), by `@lxman`): Support native unspaced `<｜DSML｜parameter>` inside `<｜DSML｜function_calls>` and balanced nested DSML blocks/invokes/parameters inside string and typed tool arguments across both whole and streaming parsers.
+- **Patch `0117`** (PR [#281](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/281), addresses [#279](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/279), by `@lxman`): Flush active decode streams' newly sampled tokens (`deliverReady`) before blocking on joiners' non-join `runFinals()` in `lane_rounds.zig`, reducing client-visible SSE gap stacking.
+- **Patch `0118`** (PR [#271](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/271), by `@matrixfede`): Respect the absolute image read deadline on the active vision socket (and handle `EINTR`/`EAGAIN` on `poll`/`recv`) instead of aborting slow image batches with HTTP `503 VisionIo` after 3 missed health probes — live verified with a 24-image batch (`8.06s`, HTTP `200`).
+- **Vision startup fail-fast (`start.sh`, `scripts/test_scripts.py`, `README.md`)** (PR [#268](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/268), addresses [#256](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/256), by `@lxman`): Fail fast with container logs and CUDA diagnostics when `dsv41-vision` exits early instead of waiting up to `VISION_WAIT` (`180s`) silently.
 
 ## 2026-12-19 (v1.5.0)
 
@@ -30,6 +47,18 @@ Ported strictly lossless engine, vision, config, and 2-Spark fleet operations im
 - Clean `TF_REF=83b5b7f1` replay applied 118/118 patches with 0 rejects. `test-dsv41-env-host`: 4/4 steps, 31/31 tests; a negative control with a wrong first count failed as expected and restoration passed.
 - Verification on DragonCave: `test_scripts.py` 109/109 with a test-only `ss` shim hiding SearXNG `:8888` (pristine and pre-merge trees have the same six port failures without it); `test_systemd_unit.py` 6 OK (3 skipped), `test_vision_malloc.py` 5 OK, `test_vision_cache.py` 8 OK, `test_image_processor.py` 4 OK, `test_fleet_doctor.py` 5 OK; `test-dsv41-state` 5/5, `test-dsv41-cuda-host` 686/686. `test-lane-api-host` is 1183/1185 with only the two known `load_ledger_test` failures; the no-`9006` control is 1181/1183 with the same two.
 - Union resolution preserves the fork's vision/telemetry gates and metrics wiring. `0111` does not touch the listener bind path, so the 60 s stop/start wait remains. The 262K default `MAX_TOKENS` leaves `CONTEXT`/`POOL_TOKENS` unchanged; omitted request limits clamp to remaining context room, while explicit over-room requests still refuse with the current no-`--clamp-max-tokens` configuration.
+
+## 2026-12-19 (fork: upstream v1.4.6 merge)
+
+- Merged upstream v1.4.6 (`924e81c`, `fc5cc7f`) into the fork. No new engine patches: upstream is still
+  `0001`–`0110` (with the known `0089` gap, 109 files), so the telemetry layer `9001`–`9005` was replayed
+  unchanged and the `env_validate_test.zig` rule-count tuple (`{124, 76, 45, 56}`) is unchanged.
+- Union resolutions: `start.sh` keeps the telemetry metrics args/mounts and `VISION_LAUNCHED`/`HEAD_LAUNCHED`
+  cleanup on top of upstream's `--idle-unload-s` sidecar args and `HEAD_CID` foreground handoff;
+  `scripts/config.sh` keeps the `eff_images`/`eff_bias_vl` vision gate alongside upstream's
+  `resolve_runtime_floors`; `tools/vision/vision_encoder.py` ports the metrics listener, `begin`/`finish`
+  accounting and `sample_memory` into upstream's segmented `handle_frame`/`send_reply` framing and
+  lock-guarded monotonic idle timer (`maybe_unload_idle`).
 
 ## 2026-12-19 (v1.4.6)
 
