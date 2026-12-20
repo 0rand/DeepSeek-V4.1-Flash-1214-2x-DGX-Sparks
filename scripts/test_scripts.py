@@ -860,7 +860,31 @@ class RuntimeMemoryGuardrails(StartRestart):
 
 
 class VisionIdleUnload(StartRestart):
-    """VISION_IDLE_UNLOAD_S validates 0..999999 and forwards --idle-unload-s on head and worker."""
+    """VISION_IDLE_UNLOAD_S defaults to 60 on worker (0 on head), skips preload when >0, and validates 0..999999."""
+
+    def test_defaults_and_preload_coupling(self):
+        code_h, out_h = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "0",
+        })
+        self.assertEqual(code_h, 0, out_h)
+        self.assertIn("idle_unload_s=0", out_h)
+        self.assertIn("preload=1", out_h)
+
+        code_w, out_w = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "1",
+            "FABRIC_PEER": "192.0.2.2",
+        })
+        self.assertEqual(code_w, 0, out_w)
+        self.assertIn("idle_unload_s=60", out_w)
+        self.assertIn("preload=0", out_w)
+
+        code_w0, out_w0 = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "1",
+            "FABRIC_PEER": "192.0.2.2", "VISION_IDLE_UNLOAD_S": "0",
+        })
+        self.assertEqual(code_w0, 0, out_w0)
+        self.assertIn("idle_unload_s=0", out_w0)
+        self.assertIn("preload=1", out_w0)
 
     def test_dry_run_and_validation(self):
         for on_worker in ("0", "1"):
@@ -871,6 +895,7 @@ class VisionIdleUnload(StartRestart):
                 })
                 self.assertEqual(code, 0, out)
                 self.assertIn("idle_unload_s=600", out)
+                self.assertIn("preload=0", out)
         for bad in ("-1", "1000000", "60.5", "abc"):
             with self.subTest(bad=bad):
                 code, out = self.run_script(["start.sh", "restart"], {
@@ -1067,8 +1092,13 @@ exit 0
             f.write("\ndetect_links() { MASTER_ADDR=127.0.0.1; NODE_DEV=(d d); NODE_HCAS=(h h); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1); LINK_WORKER_ADDR=('' 127.0.0.2); }\n")
 
     def spawn_foreground(self, extra=None):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = str(s.getsockname()[1])
         env = {
             **self.env,
+            "PORT": free_port,
             "PREPARE": "0",
             "FOREGROUND": "1",
             "MIN_AVAIL_GIB": "0",
