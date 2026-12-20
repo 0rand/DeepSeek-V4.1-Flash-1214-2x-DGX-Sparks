@@ -40,6 +40,30 @@ in [`REPORT.md`](REPORT.md).
 
 ---
 
+## Fork build and test results (v1.5.2)
+
+Measured on our two DGX Sparks, 2026-12-20 — full report:
+[BUILD-TEST-RESULTS.md](BUILD-TEST-RESULTS.md).
+
+- **Merge:** `7dda887` (parents `f77a239` + `f8a3630`), image
+  `tensorfold-dsv41:dsv41-mul1-tp2-dcb0d15f0d2e` (`sha256:8e024bd5…`).
+- **Patch layer:** 117 upstream (`0001`–`0118`) + our telemetry `9001`–`9006` = **123**;
+  fresh `TF_REF` replay **123/123, 0 rejects**; env rule tuple **`{125, 76, 45, 56}`**
+  unchanged.
+- **Config under test:** `KV_SPLIT=1`, `PARALLEL=8`, `POOL_TOKENS=8388608` (8M split),
+  `SESSION_DISK_MIN=16384`, `ENGINE_NCCL_TRIM=1` (`NCCL_PROTO=Simple`, 8 connections),
+  vision sidecar on the worker with `VISION_PRELOAD=0` and `--idle-unload-s 60`.
+- **Memory reclaim measured:** the v1.5.2 4M default-trim boot reported **7.0 / 6.9 GiB**
+  available vs **3.25 / 2.51 GiB** on the v1.5.0 4M boot — **+3.75 / +4.39 GiB**.
+- **Throughput:** pp8192/tg1024 @ c1 **2,347.59 tok/s prefill / 76.99 tok/s decode**;
+  aggregate decode **63.11 / 88.87 / 119.17 / 145.36 tok/s** at c1 / c2 / c4 / c8.
+- **Media:** 10 images + 2 videos through the vision sidecar, HTTP 200, 25,370 prompt
+  tokens.
+- **Open:** `/v1/models` still advertises `video=false` / `max_videos_per_request=null`
+  while the sidecar media request succeeds.
+
+---
+
 ## Performance
 
 Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2, `EXPERT_TOPP=0.85`, DSpark drafts on, strictly 100% unbiased sampling):
