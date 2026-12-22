@@ -130,11 +130,28 @@ SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 # Same shape as sushi --prefix-cache-disk 0|off. The RAM tier (SESSION_RAM_MIB) stays.
 SESSION_DISK="${SESSION_DISK:-1}"
 # Minimum tokens for an entry to be worth spilling (accepts(pos) = pos >= min_tokens).
-# A floor, not a cadence: spill is eviction-driven (SESSION_RAM_MIB); this only decides
-# whether an evicted entry is parked or dropped.
-SESSION_DISK_MIN="${SESSION_DISK_MIN:-1024}"
+# A floor, not a cadence: with SESSION_PERSIST=1 writes happen on keep; this still decides
+# what is worth a file — shorter entries are dropped, never parked (spill service spec P4).
+SESSION_DISK_MIN="${SESSION_DISK_MIN:-8192}"
 # 0081: write a newer turn as a delta on the file its leading pages came from
 SESSION_DELTA="${SESSION_DELTA:-0}"
+# --- spill service (9007): the SSD save/recovery tier ----------------------------------
+# Persist on keep: mirror every published entry to the NVMe tier without evicting it.
+# The disk holds the kept set; eviction of a mirrored entry writes nothing (fast path).
+SESSION_PERSIST="${SESSION_PERSIST:-0}"
+# Pre-park the LRU tail once the RAM tier passes this share of SESSION_RAM_MIB (0: off).
+# Moves writes off the eviction path: by the time trimRam evicts, the file already exists.
+SESSION_HIGHWATER="${SESSION_HIGHWATER:-0}"
+# No persist may leave less than this many GiB free on the tier filesystem: trim LRU, then refuse.
+SESSION_MIN_FREE_GIB="${SESSION_MIN_FREE_GIB:-0}"
+# At start, prune other session build namespaces keeping the newest N by mtime (0: keep all).
+SESSION_KEEP_BUILDS="${SESSION_KEEP_BUILDS:-0}"
+# Clean-shutdown flush budget in seconds (docker stop grace must exceed it).
+SESSION_FLUSH_S="${SESSION_FLUSH_S:-60}"
+# Cap on persist bytes queued within one save pass; over it a persist defers to eviction (0: off).
+SESSION_INFLIGHT_GIB="${SESSION_INFLIGHT_GIB:-0}"
+# Drop entries a newer entry of the chain covers (keep the leaf, not every turn).
+SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-0}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
@@ -379,6 +396,12 @@ check_runtime_memory_knobs() {
   check_nonneg_finite_gib SERVE_DIP_GIB "$SERVE_DIP_GIB"
   check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
   check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
+  check_nonneg_finite_gib SESSION_MIN_FREE_GIB "$SESSION_MIN_FREE_GIB"
+  check_nonneg_finite_gib SESSION_INFLIGHT_GIB "$SESSION_INFLIGHT_GIB"
+  LC_ALL=C awk -v h="$SESSION_HIGHWATER" 'BEGIN { exit !(h >= 0 && h <= 1) }' \
+    || die "SESSION_HIGHWATER ($SESSION_HIGHWATER) must be a fraction from 0 to 1"
+  check_nonneg_int_range SESSION_KEEP_BUILDS "$SESSION_KEEP_BUILDS" 4294967295
+  check_nonneg_int_range SESSION_FLUSH_S "$SESSION_FLUSH_S" 4294967295
   check_nonneg_finite_gib PF_WS_FLOOR_GIB "$PF_WS_FLOOR_GIB"
   check_nonneg_finite_gib GRAPH_FLOOR_GIB "$GRAPH_FLOOR_GIB"
   LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v f="$FLOOR_GIB" 'BEGIN { exit !(h > 0 && h <= f) }' \
@@ -467,6 +490,13 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
     "TF_DSV41_SESSION_DISK_MIN=$SESSION_DISK_MIN"
     "TF_DSV41_SESSION_DELTA=$SESSION_DELTA"
+    "TF_DSV41_SESSION_PERSIST=$SESSION_PERSIST"
+    "TF_DSV41_SESSION_HIGHWATER=$SESSION_HIGHWATER"
+    "TF_DSV41_SESSION_MIN_FREE_GIB=$SESSION_MIN_FREE_GIB"
+    "TF_DSV41_SESSION_KEEP_BUILDS=$SESSION_KEEP_BUILDS"
+    "TF_DSV41_SESSION_FLUSH_S=$SESSION_FLUSH_S"
+    "TF_DSV41_SESSION_INFLIGHT_GIB=$SESSION_INFLIGHT_GIB"
+    "TF_DSV41_SESSION_SKIP_COVERED=$SESSION_SKIP_COVERED"
     "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
     "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
     "TF_SSE_PACE=$SSE_PACE"
@@ -733,7 +763,7 @@ prepared_state() {
      "pool=$POOL_TOKENS"
      "kv_split=$KV_SPLIT"
      "parallel=$PARALLEL"
-     "sessions=$SESSIONS:$SESSION_SLOTS:$SESSION_DISK_GIB:$SESSION_RAM_MIB"
+     "sessions=$SESSIONS:$SESSION_SLOTS:$SESSION_DISK_GIB:$SESSION_RAM_MIB:$SESSION_PERSIST:$SESSION_HIGHWATER"
      "drafts=$DRAFTS"
      "phase_metrics=$TENSORFOLD_PHASE_METRICS"
      "worker_metrics=$TF_METRICS_HOST:$TF_METRICS_PORT"

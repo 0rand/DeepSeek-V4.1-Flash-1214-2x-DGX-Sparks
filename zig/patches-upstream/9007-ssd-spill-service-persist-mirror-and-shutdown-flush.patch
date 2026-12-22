@@ -1,0 +1,1237 @@
+diff --git a/zig/src/core/telemetry.zig b/zig/src/core/telemetry.zig
+index 33a7f196..b3d139ee 100644
+--- a/zig/src/core/telemetry.zig
++++ b/zig/src/core/telemetry.zig
+@@ -3,8 +3,8 @@ const std = @import("std");
+ 
+ pub const Histogram = struct {
+     pub const bounds_ns = [_]u64{
+-        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+-        10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000,
++        100_000,       250_000,       500_000,       1_000_000,      2_500_000,      5_000_000,
++        10_000_000,    25_000_000,    50_000_000,    100_000_000,    250_000_000,    500_000_000,
+         1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000,
+     };
+     /// Cumulative finite buckets; +Inf is count. All storage is owned by the value.
+@@ -66,6 +66,21 @@ pub const Spill = struct {
+     recovery_invalid_total: u64 = 0,
+     restore_seconds: Histogram = .{},
+     write_seconds: Histogram = .{},
++    // the spill service (9007): write-path decision counters, mirrored field-for-field from sessions/session_metrics.zig
++    unwritten_below_floor_total: u64 = 0,
++    unwritten_covered_total: u64 = 0,
++    unwritten_no_space_total: u64 = 0,
++    unwritten_full_total: u64 = 0,
++    unwritten_deferred_total: u64 = 0,
++    unwritten_shutdown_total: u64 = 0,
++    trim_budget_total: u64 = 0,
++    trim_min_free_total: u64 = 0,
++    persist_parks_total: u64 = 0,
++    persist_touches_total: u64 = 0,
++    highwater_parks_total: u64 = 0,
++    delta_parks_total: u64 = 0,
++    shutdown_parked_total: u64 = 0,
++    shutdown_unflushed_total: u64 = 0,
+ };
+ 
+ pub const Resource = struct {
+diff --git a/zig/src/core/telemetry_prom.zig b/zig/src/core/telemetry_prom.zig
+index d73f3713..f825842c 100644
+--- a/zig/src/core/telemetry_prom.zig
++++ b/zig/src/core/telemetry_prom.zig
+@@ -23,8 +23,8 @@ pub fn write(w: *Writer, s: *const t.Snapshot) !void {
+     });
+     try family(w, "telemetry_feature_info", "gauge", "Bounded producer feature availability, not inferred zero work.");
+     for (std.enums.values(t.Feature)) |feature| try sample(w, "telemetry_feature_info", 1, &.{
+-        .{ .name = "rank", .value = rank }, .{ .name = "feature", .value = @tagName(feature) },
+-        .{ .name = "state", .value = @tagName(s.features[@intFromEnum(feature)]) },
++        .{ .name = "rank", .value = rank },                                        .{ .name = "feature", .value = @tagName(feature) },
++        .{ .name = "state", .value = @tagName(s.features[@backingInt(feature)]) },
+     });
+     if (s.sessions) |x| {
+         try metric(w, "session_ram_entries", "gauge", "RAM-resident retained session entries; disk-only entries excluded.", x.ram_entries, &labels);
+@@ -57,6 +57,12 @@ pub fn write(w: *Writer, s: *const t.Snapshot) !void {
+             .{ "crc_failed_total", "Session reads rejected for checksum mismatch." },
+             .{ "load_failed_total", "Session restore read, format or load failures other than checksum failures." },
+             .{ "load_unfit_total", "Session restores rejected as unable to fit; capacity wait polls are excluded." },
++            .{ "persist_parks_total", "Persist-on-keep mirrors that wrote a file (9007)." },
++            .{ "persist_touches_total", "Persists of an already-stored key: recency only, no write." },
++            .{ "highwater_parks_total", "Pre-parks of LRU-tail entries past the RAM-tier highwater." },
++            .{ "delta_parks_total", "Parks written as a delta on an earlier file (0 with whole-state writes)." },
++            .{ "shutdown_parked_total", "Entries the clean-shutdown flush mirrored." },
++            .{ "shutdown_unflushed_total", "Entries the shutdown flush did not write; their next prompt re-prefills." },
+         };
+         inline for (counters) |row| try metric(w, "spill_" ++ row[0], "counter", row[1], @field(x, row[0]), &labels);
+         if (x.disk_free_bytes) |free| {
+@@ -67,6 +73,14 @@ pub fn write(w: *Writer, s: *const t.Snapshot) !void {
+         inline for (.{ "recovered", "rejected", "invalid" }) |outcome| try sample(w, "spill_recovery_total", @field(x, "recovery_" ++ outcome ++ "_total"), &.{
+             .{ .name = "rank", .value = rank }, .{ .name = "outcome", .value = outcome },
+         });
++        try family(w, "spill_unwritten_total", "counter", "Persist decisions that wrote nothing, by reason.");
++        inline for (.{ "below_floor", "covered", "no_space", "full", "deferred", "shutdown" }) |reason| try sample(w, "spill_unwritten_total", @field(x, "unwritten_" ++ reason ++ "_total"), &.{
++            .{ .name = "rank", .value = rank }, .{ .name = "reason", .value = reason },
++        });
++        try family(w, "spill_trim_total", "counter", "Session files trimmed to honor a floor, by reason.");
++        inline for (.{ "budget", "min_free" }) |reason| try sample(w, "spill_trim_total", @field(x, "trim_" ++ reason ++ "_total"), &.{
++            .{ .name = "rank", .value = rank }, .{ .name = "reason", .value = reason },
++        });
+         try histogram(w, "spill_restore_seconds", "Completed physical restore attempts, including failures; excludes queue time.", &x.restore_seconds, &labels);
+         try histogram(w, "spill_write_seconds", "Completed write attempts, including failures; excludes queue time.", &x.write_seconds, &labels);
+     }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index f39c4545..e2ba91e6 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_METRICS_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 125, 76, 45, 56 }, counts);
++    try t.expectEqual([4]usize{ 126, 78, 48, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 51ee3c5c..093b1c2b 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -493,6 +493,8 @@ pub const Forward = struct {
+         reset: *const fn (ptr: *anyopaque) anyerror!void,
+         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
+         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
++        /// the clean-shutdown flush (op_sess_flush): mirror the RAM tier to NVMe within the budget (9007)
++        flush: ?*const fn (ptr: *anyopaque) anyerror!void = null,
+     };
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 5adb610a..759d7654 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -23,8 +23,7 @@ fn operationPhase(op: i64) Phase {
+         op_prefill, op_pf_multi, op_ced_multi, op_ced_finish => .prefill,
+         op_sess_restore => .restore,
+         op_stop => .draining,
+-        op_window, op_greedy, op_ds_propose, op_sample, op_sample_many,
+-        @import("slots.zig").op_rows => .decode,
++        op_window, op_greedy, op_ds_propose, op_sample, op_sample_many, @import("slots.zig").op_rows => .decode,
+         else => .nonpreemptible,
+     };
+ }
+@@ -57,6 +56,8 @@ pub const op_ced_finish: i64 = 44;
+ pub const op_sess_prompt: i64 = 45;
+ /// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+ pub const op_sess_admit: i64 = 48;
++/// 61: the clean-shutdown flush (9007): every rank mirrors its RAM tier to NVMe before its stop
++pub const op_sess_flush: i64 = 61;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+ pub const op_pf_multi: i64 = 52;
+@@ -190,10 +191,11 @@ pub fn sendRestore(f: *Forward, id: u32, want: Forward.Want, ids: ?[]const u32)
+ }
+ 
+ /// Rank 0: a session operation to the followers (before running it).
+-pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
++pub fn sendSess(f: *Forward, op: enum { save, prompt, flush }, id: u32) !void {
+     if (f.leads()) try f.link.?.send(&.{ switch (op) {
+         .save => op_sess_save,
+         .prompt => op_sess_prompt,
++        .flush => op_sess_flush,
+     }, id });
+ }
+ 
+@@ -331,6 +333,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             const run_ = x.admit orelse return error.BadPlan;
+             try run_(x.ptr, msg);
+         },
++        op_sess_flush => {
++            // the leader's clean-shutdown flush: mirror this rank's RAM tier, then the stop arrives
++            if (f.sess) |x| if (x.flush) |run_| try run_(x.ptr);
++        },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+             if (ns == 0 or ns > 16 or msg.len < 2 + 3 * ns) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/metrics_snapshot.zig b/zig/src/families/deepseek_v41/metrics_snapshot.zig
+index 5c162bce..9c2a0b09 100644
+--- a/zig/src/families/deepseek_v41/metrics_snapshot.zig
++++ b/zig/src/families/deepseek_v41/metrics_snapshot.zig
+@@ -54,6 +54,20 @@ fn mapSpill(src: anytype) telemetry.Spill {
+         .recovery_invalid_total = src.recovery_invalid_total,
+         .restore_seconds = mapHistogram(src.restore_seconds),
+         .write_seconds = mapHistogram(src.write_seconds),
++        .unwritten_below_floor_total = src.unwritten_below_floor_total,
++        .unwritten_covered_total = src.unwritten_covered_total,
++        .unwritten_no_space_total = src.unwritten_no_space_total,
++        .unwritten_full_total = src.unwritten_full_total,
++        .unwritten_deferred_total = src.unwritten_deferred_total,
++        .unwritten_shutdown_total = src.unwritten_shutdown_total,
++        .trim_budget_total = src.trim_budget_total,
++        .trim_min_free_total = src.trim_min_free_total,
++        .persist_parks_total = src.persist_parks_total,
++        .persist_touches_total = src.persist_touches_total,
++        .highwater_parks_total = src.highwater_parks_total,
++        .delta_parks_total = src.delta_parks_total,
++        .shutdown_parked_total = src.shutdown_parked_total,
++        .shutdown_unflushed_total = src.shutdown_unflushed_total,
+     };
+ }
+ 
+@@ -136,32 +150,32 @@ pub fn snapshot(m: *model.Model) telemetry.Snapshot {
+     };
+     const f = &out.features;
+     // Sessions and the disk tier are DeepSeek features; absent configuration is disabled, not unsupported.
+-    f[@intFromEnum(telemetry.Feature.sessions)] = .disabled;
+-    f[@intFromEnum(telemetry.Feature.spill)] = .disabled;
+-    f[@intFromEnum(telemetry.Feature.logical_pool)] = .unsupported;
+-    f[@intFromEnum(telemetry.Feature.graph)] = .disabled;
+-    f[@intFromEnum(telemetry.Feature.engram)] = .disabled;
+-    f[@intFromEnum(telemetry.Feature.resource)] = .active;
+-    f[@intFromEnum(telemetry.Feature.memory_floor)] = .disabled;
+-    if (m.tcfg.rank == 0) f[@intFromEnum(telemetry.Feature.tool_emission)] = .active;
++    f[@backingInt(telemetry.Feature.sessions)] = .disabled;
++    f[@backingInt(telemetry.Feature.spill)] = .disabled;
++    f[@backingInt(telemetry.Feature.logical_pool)] = .unsupported;
++    f[@backingInt(telemetry.Feature.graph)] = .disabled;
++    f[@backingInt(telemetry.Feature.engram)] = .disabled;
++    f[@backingInt(telemetry.Feature.resource)] = .active;
++    f[@backingInt(telemetry.Feature.memory_floor)] = .disabled;
++    if (m.tcfg.rank == 0) f[@backingInt(telemetry.Feature.tool_emission)] = .active;
+     if (m.sessions) |s| {
+         out.sessions = mapSession(s.store.telemetrySnapshot());
+-        f[@intFromEnum(telemetry.Feature.sessions)] = .active;
++        f[@backingInt(telemetry.Feature.sessions)] = .active;
+         if (s.disk) |d| {
+             out.spill = mapSpill(d.telemetrySnapshot());
+-            f[@intFromEnum(telemetry.Feature.spill)] = .active;
++            f[@backingInt(telemetry.Feature.spill)] = .active;
+         }
+     }
+     if (m.gt.rows) |b| {
+         out.graph = mapGraph(b);
+-        f[@intFromEnum(telemetry.Feature.graph)] = .active;
++        f[@backingInt(telemetry.Feature.graph)] = .active;
+     }
+     if (m.f.engram_rows) |rows| {
+         out.engram = mapEngram(rows, @import("engram_gate_fwd.zig").of(&m.f));
+-        f[@intFromEnum(telemetry.Feature.engram)] = .active;
++        f[@backingInt(telemetry.Feature.engram)] = .active;
+     }
+     out.resource = sampleResource(m, now);
+-    if (out.resource.?.memory_floor_bytes != null) f[@intFromEnum(telemetry.Feature.memory_floor)] = .active;
++    if (out.resource.?.memory_floor_bytes != null) f[@backingInt(telemetry.Feature.memory_floor)] = .active;
+     if (m.f.link) |link| {
+         const t = link.telemetry;
+         var h: telemetry.Histogram = .{};
+@@ -174,7 +188,7 @@ pub fn snapshot(m: *model.Model) telemetry.Snapshot {
+             .wait_ns = t.wait_ns,
+             .wait_seconds = h,
+         };
+-        f[@intFromEnum(telemetry.Feature.transport)] = .active;
++        f[@backingInt(telemetry.Feature.transport)] = .active;
+     }
+     if (m.startup_total_ns > 0) {
+         out.startup = .{
+@@ -183,8 +197,8 @@ pub fn snapshot(m: *model.Model) telemetry.Snapshot {
+             .sessions_ns = m.startup_sessions_ns,
+             .total_ns = m.startup_total_ns,
+         };
+-        f[@intFromEnum(telemetry.Feature.startup)] = .active;
+-    } else f[@intFromEnum(telemetry.Feature.startup)] = .unsupported;
++        f[@backingInt(telemetry.Feature.startup)] = .active;
++    } else f[@backingInt(telemetry.Feature.startup)] = .unsupported;
+     return out;
+ }
+ 
+@@ -195,8 +209,13 @@ pub fn read(ctx: *anyopaque) telemetry.Snapshot {
+ 
+ test "session and spill values map by value without aliasing producer storage" {
+     const src: @import("sessions").session_metrics.Spill = .{
+-        .budget_bytes = 10, .charged_bytes = 7, .stored_bytes = 6, .entries = 2,
+-        .loaded_total = 3, .loaded_tokens_total = 90, .loaded_bytes_total = 120,
++        .budget_bytes = 10,
++        .charged_bytes = 7,
++        .stored_bytes = 6,
++        .entries = 2,
++        .loaded_total = 3,
++        .loaded_tokens_total = 90,
++        .loaded_bytes_total = 120,
+     };
+     var spill = src;
+     spill.restore_seconds.observeNs(2_000_000);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 23c45812..cb63cc5b 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -413,6 +413,8 @@ pub const Served = struct {
+             sh.deinit();
+             gpa.destroy(sh);
+         }
++        // the spill service (9007, P5): flush the RAM tier to NVMe while the followers' loops still run
++        if (s.m.sessions) |sess| sess.flushShutdown();
+         s.m.f.stop() catch {}; // the followers' loops end
+         if (s.phases) |x| {
+             x.flush(gpa, s.io);
+@@ -434,8 +436,8 @@ pub const Served = struct {
+ fn telemetrySource(ctx: *anyopaque) api.telemetry.Snapshot {
+     const s: *Served = @ptrCast(@alignCast(ctx));
+     var snap = @import("metrics_snapshot.zig").snapshot(s.m);
+-    if (s.m.f.kv != null) snap.features[@intFromEnum(api.telemetry.Feature.logical_pool)] = .active;
+-    snap.features[@intFromEnum(api.telemetry.Feature.vision)] = if (s.vision_sc != null) .active else .disabled;
++    if (s.m.f.kv != null) snap.features[@backingInt(api.telemetry.Feature.logical_pool)] = .active;
++    snap.features[@backingInt(api.telemetry.Feature.vision)] = if (s.vision_sc != null) .active else .disabled;
+     return snap;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 789ad26e..c7a2a953 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -40,6 +40,18 @@ pub const Options = struct {
+     delta: bool = false,
+     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
+     several: bool = false,
++    /// TF_DSV41_SESSION_PERSIST=1: persist on keep — mirror published entries to the tier without evicting (9007)
++    persist: bool = false,
++    /// TF_DSV41_SESSION_HIGHWATER: pre-park the LRU tail past this share of the RAM tier (0: off)
++    highwater: f64 = 0,
++    /// TF_DSV41_SESSION_MIN_FREE_GIB: no persist leaves less free on the tier's filesystem (0: off)
++    min_free_bytes: u64 = 0,
++    /// TF_DSV41_SESSION_KEEP_BUILDS: at open, prune other compat namespaces keeping the newest N (0: keep all)
++    keep_builds: u32 = 0,
++    /// TF_DSV41_SESSION_FLUSH_S: clean-shutdown flush budget in seconds
++    flush_s: u64 = 60,
++    /// TF_DSV41_SESSION_INFLIGHT_GIB: cap on persist bytes queued within one save pass (0: off)
++    inflight_bytes: u64 = 0,
+ };
+ 
+ fn flag(name: [:0]const u8) !bool {
+@@ -48,7 +60,7 @@ fn flag(name: [:0]const u8) !bool {
+ 
+ /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
+ fn policy(o: Options) sessions.store.Policy {
+-    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta };
++    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .persist = o.persist, .highwater = o.highwater, .inflight_bytes = o.inflight_bytes };
+ }
+ 
+ test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
+@@ -74,6 +86,12 @@ pub fn optionsFromEnv() !Options {
+     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+     o.delta = try flag("TF_DSV41_SESSION_DELTA");
+     o.several = try flag("TF_DSV41_SESSION_SLOTS");
++    o.persist = try flag("TF_DSV41_SESSION_PERSIST");
++    o.highwater = try @import("sys").environment.read(f64, "TF_DSV41_SESSION_HIGHWATER", o.highwater);
++    if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_MIN_FREE_GIB", null)) |v| o.min_free_bytes = @intFromFloat(v * (1 << 30));
++    o.keep_builds = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_KEEP_BUILDS", o.keep_builds);
++    o.flush_s = try @import("sys").environment.read(u64, "TF_DSV41_SESSION_FLUSH_S", o.flush_s);
++    if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_INFLIGHT_GIB", null)) |v| o.inflight_bytes = @intFromFloat(v * (1 << 30));
+     return o;
+ }
+ 
+@@ -109,6 +127,8 @@ pub const Sessions = struct {
+     /// full mode: the drafter's rings ride in the snapshot; a restore sets the pass's context start through `ds_set`
+     ds_rings: bool = false,
+     ds_set: ?DsSet = null,
++    /// the clean-shutdown flush budget (TF_DSV41_SESSION_FLUSH_S)
++    flush_s: u64 = 60,
+ 
+     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
+ 
+@@ -118,7 +138,7 @@ pub const Sessions = struct {
+         if (kx.slots.len != shape.slots) return error.SlotRange;
+         const s = try gpa.create(Sessions);
+         errdefer gpa.destroy(s);
+-        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .keys = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
++        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .keys = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa), .flush_s = o.flush_s };
+         errdefer s.names.deinit();
+         const na = s.names.allocator();
+         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
+@@ -192,7 +212,7 @@ pub const Sessions = struct {
+             var full: [32]u8 = undefined;
+             h.final(&full);
+             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
+-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
++            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .min_free_bytes = o.min_free_bytes, .keep_builds = o.keep_builds, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
+         }
+         errdefer if (s.disk) |dd| dd.close();
+         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
+@@ -202,7 +222,7 @@ pub const Sessions = struct {
+             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
+             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
+         }
+-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn };
++        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .flush = flushFn };
+         return s;
+     }
+ 
+@@ -585,4 +605,26 @@ pub const Sessions = struct {
+         };
+         return n;
+     }
++
++    fn flushFn(ptr: *anyopaque) anyerror!void {
++        const s: *Sessions = @ptrCast(@alignCast(ptr));
++        s.flushNow();
++    }
++
++    /// This rank's clean-shutdown flush (P5): mirror the RAM tier to NVMe within the budget.
++    /// Best effort by contract: a failed or late entry is lost and counted, the next boot re-prefills it.
++    pub fn flushNow(s: *Sessions) void {
++        if (s.store.disk == null or !s.store.policy.persist) return;
++        const before = s.store.stats;
++        const deadline = std.Io.Clock.awake.now(s.io).toNanoseconds() + @as(i128, @intCast(s.flush_s)) * std.time.ns_per_s;
++        s.store.flushAll(deadline) catch |err| std.log.scoped(.dsv41).warn("sessions: shutdown flush stopped ({t})", .{err});
++        if (!quiet) std.log.scoped(.dsv41).info("sessions: shutdown flush parked {d} entries, {d} unflushed", .{ s.store.stats.shutdown_parked - before.shutdown_parked, s.store.stats.shutdown_unflushed - before.shutdown_unflushed });
++    }
++
++    /// Rank 0 at close: the followers flush in their op order (before their stop), then this rank flushes.
++    pub fn flushShutdown(s: *Sessions) void {
++        if (s.store.disk == null or !s.store.policy.persist) return;
++        s.f.sendSess(.flush, 0) catch |err| std.log.scoped(.dsv41).warn("sessions: the followers were not told to flush ({t})", .{err});
++        s.flushNow();
++    }
+ };
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 6795eb70..5531f604 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -106,6 +106,12 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SESSION_PERSIST", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: persist on keep — mirror published entries to the NVMe tier without evicting; the spill service)" },
++    .{ .name = "TF_DSV41_SESSION_HIGHWATER", .scope = .dsv41, .kind = .real, .min = 0, .max = 1, .forms = "a fraction from 0 to 1 (pre-park the LRU tail past this share of the RAM tier; 0: off)" },
++    .{ .name = "TF_DSV41_SESSION_MIN_FREE_GIB", .scope = .dsv41, .kind = .real, .min = 0, .forms = "a finite nonnegative GiB floor: a persist that would leave less free is trimmed, then refused (0: off)" },
++    .{ .name = "TF_DSV41_SESSION_KEEP_BUILDS", .scope = .dsv41, .kind = .u32, .forms = "a whole count of session build namespaces to keep at start (0: keep all)" },
++    .{ .name = "TF_DSV41_SESSION_FLUSH_S", .scope = .dsv41, .kind = .u64, .min = 1, .forms = "a whole clean-shutdown flush budget in seconds from 1" },
++    .{ .name = "TF_DSV41_SESSION_INFLIGHT_GIB", .scope = .dsv41, .kind = .real, .min = 0, .forms = "a finite nonnegative GiB cap on persist bytes queued within one save pass (0: off)" },
+     .{ .name = "TF_DSV41_ENGRAM_QD", .scope = .dsv41, .kind = .u32, .forms = "a whole reader-thread count from 0 to 4294967295 (0 reads serially)" },
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index 729f0c47..bdbd348b 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -35,6 +35,10 @@ pub const Options = struct {
+     budget: u64 = 64 << 30,
+     /// entries shorter than this are dropped, not parked
+     min_tokens: u64 = 1024,
++    /// a persist whose write would leave the filesystem below this many bytes free is trimmed, then refused (0: off)
++    min_free_bytes: u64 = 0,
++    /// at open, prune other compat namespaces keeping the newest N by mtime; 0 keeps all (P6)
++    keep_builds: u32 = 0,
+     /// O_DIRECT where the filesystem takes it (buffered with the page cache dropped otherwise)
+     direct: bool = true,
+     /// staging buffers and their size: the host transient of any park or restore
+@@ -175,12 +179,49 @@ pub const Disk = struct {
+         const dir = try root.createDirPathOpen(io, sub, .{ .open_options = .{ .iterate = true }, .permissions = @import("disk_namespace.zig").private });
+         errdefer dir.close(io);
+         try @import("disk_namespace.zig").prepare(dir, io, opts.fresh_start);
++        if (opts.keep_builds > 0) Disk.pruneBuilds(gpa, io, root, opts.keep_builds, opts.compat[0..8], opts.rank);
+         d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = dir, .staging = try Staging.init(gpa, io, @max(2, opts.staging), up(opts.chunk)), .lanes = undefined, .metrics = .init(io, opts.budget) };
+         errdefer d.staging.deinit();
+         d.lanes = try Lanes.start(gpa, io, &d.staging, @max(1, opts.lanes));
+         return d;
+     }
+ 
++    /// Removes other builds' namespaces keeping the newest `keep` by mtime (P6, 1017's keep_builds).
++    /// Each rank deletes only its own `rank<r>` subdir of a foreign compat dir; the parent goes when empty.
++    /// This build's own namespace is never touched. Unreadable dirs are skipped, never crashed on.
++    fn pruneBuilds(gpa: std.mem.Allocator, io: Io, root: Io.Dir, keep: u32, compat: *const [8]u8, rank: u32) void {
++        const Build = struct { name: [64]u8, len: u8, mtime: i128 };
++        var mine_buf: [32]u8 = undefined;
++        const mine = std.fmt.bufPrint(&mine_buf, "{x}", .{compat}) catch return;
++        var builds: std.ArrayList(Build) = .empty;
++        defer builds.deinit(gpa);
++        var it = root.iterate();
++        while (true) {
++            const maybe_ent = it.next(io) catch break;
++            const ent = maybe_ent orelse break;
++            if (ent.kind != .directory or ent.name.len >= 64) continue;
++            if (std.mem.eql(u8, ent.name, mine)) continue;
++            const st = root.statFile(io, ent.name, .{ .follow_symlinks = false }) catch continue;
++            var b: Build = .{ .name = undefined, .len = @intCast(ent.name.len), .mtime = st.mtime.nanoseconds };
++            @memcpy(b.name[0..ent.name.len], ent.name);
++            builds.append(gpa, b) catch return;
++        }
++        std.mem.sort(Build, builds.items, {}, struct {
++            fn newer(_: void, a: Build, b: Build) bool {
++                return a.mtime > b.mtime;
++            }
++        }.newer);
++        var removed: u32 = 0;
++        for (builds.items[@min(@as(usize, keep), builds.items.len)..]) |b| {
++            var rb: [80]u8 = undefined;
++            const rank_sub = std.fmt.bufPrint(&rb, "{s}/rank{d}", .{ b.name[0..b.len], rank }) catch continue;
++            root.deleteTree(io, rank_sub) catch continue;
++            root.deleteDir(io, b.name[0..b.len]) catch {}; // goes when every rank's subdir is gone
++            removed += 1;
++        }
++        if (removed > 0) std.log.warn("sessions: pruned {d} old session build(s), keeping {d}", .{ removed, keep });
++    }
++
+     pub fn close(d: *Disk) void {
+         d.lanes.shutdown();
+         d.staging.deinit();
+@@ -196,6 +237,33 @@ pub const Disk = struct {
+         return pos >= d.opts.min_tokens;
+     }
+ 
++    /// Physical bytes free on the tier's filesystem; null: unreadable (then the free floor never blocks a write).
++    pub fn freeBytes(d: *Disk) ?u64 {
++        return metrics.freeBytes(d.dir);
++    }
++
++    /// Deletes least recently used files without dependents until a `size`-byte write leaves
++    /// `min_free_bytes` still free (P2). False: still short — the caller must refuse the write.
++    /// Deleted keys go to `out` so the store can drop their index entries, as with `trim`.
++    pub fn trimForFree(d: *Disk, size: u64, out: *std.ArrayList(Digest)) !bool {
++        while (true) {
++            const free = d.freeBytes() orelse return true;
++            if (free >= size +| d.opts.min_free_bytes) return true;
++            var victim: u32 = none;
++            var id = d.oldest;
++            while (id != none) : (id = d.recs.items[id].newer) if (d.recs.items[id].refs == 0) {
++                victim = id;
++                break;
++            };
++            if (victim == none) return false; // every remaining file has dependents
++            const key = d.recs.items[victim].key;
++            try d.remove(key);
++            try out.append(d.gpa, key);
++            d.stats.evicted += 1;
++            d.metrics.trimmed(.min_free);
++        }
++    }
++
+     pub fn get(d: *Disk, key: Digest) ?*Rec {
+         const i = d.by_key.get(key) orelse return null;
+         return &d.recs.items[i];
+@@ -603,6 +671,7 @@ pub const Disk = struct {
+                 try d.remove(key);
+                 try out.append(d.gpa, key);
+                 d.stats.evicted += 1;
++                d.metrics.trimmed(.budget);
+                 id = d.oldest; // a removed file may free its base
+                 continue;
+             }
+diff --git a/zig/src/sessions/jobs.zig b/zig/src/sessions/jobs.zig
+index 718f9656..14970a11 100644
+--- a/zig/src/sessions/jobs.zig
++++ b/zig/src/sessions/jobs.zig
+@@ -19,6 +19,8 @@ pub const Job = struct {
+     /// park: the file to write (the buffers and borrowed views below) and its size once written
+     src: disk_mod.WriteSrc = undefined,
+     size: u64 = 0,
++    /// a park that mirrors without releasing RAM (persist on keep, 9007): settle keeps the entry resident
++    persist: bool = false,
+     /// restore: files base first, the sink, the bounded state read
+     extents: []disk_mod.Extent = &.{},
+     sink: disk_mod.ReadSink = undefined,
+diff --git a/zig/src/sessions/persist_test.zig b/zig/src/sessions/persist_test.zig
+new file mode 100644
+index 00000000..abba7c53
+--- /dev/null
++++ b/zig/src/sessions/persist_test.zig
+@@ -0,0 +1,248 @@
++//! The spill service (9007): persist on keep mirrors without evicting; floors refuse; the flush spills on shutdown.
++
++const std = @import("std");
++const testing = std.testing;
++const pool_mod = @import("pool.zig");
++const Pool = pool_mod.Pool;
++const Slot = pool_mod.Slot;
++const Family = pool_mod.Family;
++const HostPool = @import("pagestore.zig").HostPool;
++const disk_mod = @import("disk.zig");
++const store_mod = @import("store.zig");
++const Store = store_mod.Store;
++const Bounded = store_mod.Bounded;
++
++const page = 64;
++const fams = [_]Family{
++    .{ .name = "comp.2", .ratio = 2, .row_bytes = 584, .split = true },
++    .{ .name = "index_k.2", .ratio = 2, .row_bytes = 132 },
++};
++
++/// Bounded state in host memory: one blob naming its chat and length.
++const HostBounded = struct {
++    gpa: std.mem.Allocator,
++    bytes: []u8,
++
++    fn make(gpa: std.mem.Allocator, chat: u32, pos: u64) !Bounded {
++        const h = try gpa.create(HostBounded);
++        h.* = .{ .gpa = gpa, .bytes = try gpa.alloc(u8, 3000) };
++        for (h.bytes, 0..) |*b, i| b.* = @truncate(i +% chat *% 17 +% pos);
++        return .{ .ptr = h, .vtable = &vt, .logical_bytes = 3000 };
++    }
++    const vt: Bounded.VTable = .{ .nbytes = nbytes, .blobs = blobs, .release = release };
++    fn nbytes(p: *anyopaque) u64 {
++        const h: *HostBounded = @ptrCast(@alignCast(p));
++        return h.bytes.len;
++    }
++    fn blobs(p: *anyopaque, gpa: std.mem.Allocator) anyerror![]disk_mod.Blob {
++        const h: *HostBounded = @ptrCast(@alignCast(p));
++        const out = try gpa.alloc(disk_mod.Blob, 1);
++        out[0] = .{ .name = try gpa.dupe(u8, "rings"), .bytes = try gpa.dupe(u8, h.bytes) };
++        return out;
++    }
++    fn release(p: *anyopaque) void {
++        const h: *HostBounded = @ptrCast(@alignCast(p));
++        h.gpa.free(h.bytes);
++        h.gpa.destroy(h);
++    }
++};
++
++const Rank = struct {
++    pool: Pool,
++    host: HostPool,
++    disk: *disk_mod.Disk,
++    store: Store,
++
++    fn init(r: *Rank, gpa: std.mem.Allocator, root: []const u8, policy: store_mod.Policy, min_tokens: u64) !void {
++        r.pool = try Pool.init(gpa, .{ .families = &fams, .page = page }, 96 * page, 1, 0);
++        r.host = try HostPool.init(gpa, &r.pool);
++        r.disk = try disk_mod.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(9), .rank = 0, .world = 1, .chunk = 64 << 10, .staging = 4, .lanes = 2, .min_tokens = min_tokens });
++        r.store = try Store.init(gpa, testing.io, &r.pool, r.host.store(), r.disk, policy);
++    }
++
++    fn deinit(r: *Rank) void {
++        r.store.deinit();
++        r.disk.close();
++        r.host.deinit();
++        r.pool.deinit();
++    }
++
++    fn write(r: *Rank, s: *const Slot, chat: u32) void {
++        for (s.mapped(), 0..) |pg, k| for (fams, 0..) |f, fi| {
++            const v = r.host.pageOf(@intCast(fi), r.pool.familyPage(f, pg));
++            for (v, 0..) |*b, i| b.* = @truncate(i *% 13 +% k *% 101 +% chat *% 7 +% fi);
++        };
++    }
++
++    fn check(r: *Rank, s: *const Slot, chat: u32) !void {
++        var want: std.ArrayList(u8) = .empty;
++        defer want.deinit(r.host.gpa);
++        for (s.mapped(), 0..) |pg, k| for (fams, 0..) |f, fi| {
++            const v = r.host.pageOf(@intCast(fi), r.pool.familyPage(f, pg));
++            try want.resize(r.host.gpa, v.len);
++            for (want.items, 0..) |*b, i| b.* = @truncate(i *% 13 +% k *% 101 +% chat *% 7 +% fi);
++            try testing.expectEqualSlices(u8, want.items, v);
++        };
++    }
++};
++
++fn chatIds(gpa: std.mem.Allocator, chat: u32, n: usize) ![]i32 {
++    const v = try gpa.alloc(i32, n);
++    for (v, 0..) |*t, i| t.* = @intCast(chat * 100_000 + i);
++    return v;
++}
++
++/// Publish a chat's ids from a slot, free the slot, settle the plan's point.
++fn keep(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32) !?u32 {
++    try s.ensure(ids.len);
++    r.write(s, chat);
++    const id = try r.store.save(s, try HostBounded.make(gpa, chat, ids.len), ids, 1, 0);
++    _ = try s.releaseAll();
++    try r.store.settleAll();
++    return id;
++}
++
++test "spill service: persist on keep mirrors without evicting; a later eviction writes nothing" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, .{ .persist = true, .ram_bytes = 1 << 30, .delta = false }, 1);
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const a = try chatIds(gpa, 1, 10 * page);
++    defer gpa.free(a);
++
++    const id = (try keep(gpa, &r, s, 1, a)).?;
++    const st = &r.store.stats;
++    // acceptance 1: the file is registered and the entry stays in RAM — no eviction was counted
++    try testing.expectEqual(@as(u64, 1), st.persists);
++    try testing.expectEqual(@as(u64, 1), r.disk.stats.writes);
++    try testing.expect(r.store.entry(id).ram);
++    try testing.expect(r.store.entry(id).extra.file);
++    try testing.expectEqual(@as(u64, 0), st.evictions);
++    try testing.expectEqual(@as(u32, 1), r.store.ram_count);
++
++    // acceptance 2: a re-save of the same ids is a dedup at save; a persist of a stored key is a touch
++    const again = try keep(gpa, &r, s, 1, a);
++    try testing.expectEqual(@as(?u32, null), again);
++    _ = try r.store.persist(id);
++    try testing.expectEqual(@as(u64, 1), st.persist_touches);
++    try testing.expectEqual(@as(u64, 1), r.disk.stats.writes); // still one physical write
++
++    // acceptance 1 (cont): evicting a mirrored entry is the fast path — leaveRam, no second write
++    r.store.policy.ram_bytes = 1; // past budget now: the LRU entry must go
++    const b = try chatIds(gpa, 2, 10 * page);
++    defer gpa.free(b);
++    _ = try keep(gpa, &r, s, 2, b);
++    try testing.expectEqual(@as(u64, 1), st.evictions);
++    try testing.expectEqual(@as(u64, 2), r.disk.stats.writes); // only chat 2's own mirror wrote
++    try testing.expect(!r.store.entry(id).ram);
++    try testing.expect(r.store.entry(id).extra.file); // the mirror survives residency
++}
++
++test "spill service: the floors refuse and count; below-floor entries never reach the disk" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    // min_tokens 40 pages: a 10-page entry is below the floor, a 50-page entry is not
++    try r.init(gpa, root, .{ .persist = true, .ram_bytes = 1 << 30, .delta = false }, 40 * page);
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const st = &r.store.stats;
++
++    const short = try chatIds(gpa, 1, 10 * page);
++    defer gpa.free(short);
++    _ = try keep(gpa, &r, s, 1, short);
++    try testing.expectEqual(@as(u64, 1), st.persist_below_floor);
++    try testing.expectEqual(@as(u64, 0), r.disk.stats.writes);
++
++    const long = try chatIds(gpa, 2, 50 * page);
++    defer gpa.free(long);
++    _ = try keep(gpa, &r, s, 2, long);
++    try testing.expectEqual(@as(u64, 1), st.persists);
++    try testing.expectEqual(@as(u64, 1), r.disk.stats.writes);
++}
++
++test "spill service: highwater pre-parks the LRU tail without evicting anything" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
++    defer gpa.free(root);
++    // three 3000-byte snapshots: ram 10000, highwater 0.7 — past 7000 the tail mirrors, nothing evicts
++    var r: Rank = undefined;
++    try r.init(gpa, root, .{ .ram_bytes = 10_000, .delta = false }, 1);
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const st = &r.store.stats;
++
++    var ids: [3][]i32 = undefined;
++    for (&ids, 1..) |*v, chat| {
++        v.* = try chatIds(gpa, @intCast(chat), 8 * page);
++        _ = try keep(gpa, &r, s, @intCast(chat), v.*);
++        gpa.free(v.*);
++    }
++    try testing.expectEqual(@as(u64, 0), r.disk.stats.writes); // nothing mirrored yet: persist was off
++
++    // the spill service switches on (as the env would at boot): the pass mirrors the tail, never evicts
++    r.store.policy.persist = true;
++    r.store.policy.highwater = 0.7;
++    try r.store.persistPass();
++    try r.store.settleAll(); // the plan's settle point: the mirrors register
++    try testing.expectEqual(@as(u64, 2), st.highwater_parks); // loose 9000 -> mirror until <= 3000
++    try testing.expectEqual(@as(u64, 0), st.evictions);
++    try testing.expectEqual(@as(u32, 3), r.store.ram_count); // all three still resident
++    try testing.expectEqual(@as(u64, 2), r.disk.stats.writes);
++}
++
++test "spill service: the shutdown flush spills, a restart restores from NVMe" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
++    defer gpa.free(root);
++
++    const a = try chatIds(gpa, 1, 20 * page + 11);
++    defer gpa.free(a);
++
++    {
++        var r: Rank = undefined;
++        // persist OFF: only the shutdown flush writes — the card's "spill on shutdown"
++        try r.init(gpa, root, .{ .ram_bytes = 1 << 30, .delta = false }, 1);
++        defer r.deinit();
++        const s = try r.pool.newSlot(64 * page);
++        _ = try keep(gpa, &r, s, 1, a);
++        try testing.expectEqual(@as(u64, 0), r.disk.stats.writes); // nothing written while serving
++
++        try r.store.flushAll(std.math.maxInt(i128)); // the SIGTERM path
++        try testing.expectEqual(@as(u64, 1), r.store.stats.shutdown_parked);
++        try testing.expectEqual(@as(u64, 0), r.store.stats.shutdown_unflushed);
++        try testing.expectEqual(@as(u64, 1), r.disk.stats.writes);
++    }
++
++    // a fresh process over the same tier: reconcile, find, restore bit for bit
++    var r2: Rank = undefined;
++    try r2.init(gpa, root, .{ .ram_bytes = 1 << 30, .delta = false }, 1);
++    defer r2.deinit();
++    const kept = try r2.store.reconcile();
++    try testing.expectEqual(@as(u32, 1), kept);
++    const prompt = try chatIds(gpa, 1, 20 * page + 16); // five new tokens over the saved entry
++    defer gpa.free(prompt);
++    const hit = (try r2.store.find(1, prompt)).?;
++    try testing.expect(!hit.ram); // disk-only: the RAM tier started empty
++    try testing.expectEqual(@as(u64, a.len), hit.pos);
++    const s2 = try r2.pool.newSlot(64 * page);
++    const j = try r2.store.beginRestore(hit.id, s2);
++    var restored = (try r2.store.settle(j)).?;
++    defer restored.deinit(gpa);
++    try testing.expectEqual(@as(u8, @truncate(1 *% 17 +% a.len)), restored.blobs[0].bytes[0]); // bounded state came back
++    try r2.check(s2, 1); // every KV page bit for bit
++    r2.store.recordResume(hit.id, false);
++    try testing.expectEqual(@as(u64, 1), r2.store.telemetrySnapshot().resumes_nvme_total); // counted as an NVMe resume
++}
+diff --git a/zig/src/sessions/session_metrics.zig b/zig/src/sessions/session_metrics.zig
+index 7653c371..206628c3 100644
+--- a/zig/src/sessions/session_metrics.zig
++++ b/zig/src/sessions/session_metrics.zig
+@@ -4,8 +4,8 @@ const Io = std.Io;
+ 
+ pub const Histogram = struct {
+     pub const bounds_ns = [_]u64{
+-        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+-        10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000,
++        100_000,       250_000,       500_000,       1_000_000,      2_500_000,      5_000_000,
++        10_000_000,    25_000_000,    50_000_000,    100_000_000,    250_000_000,    500_000_000,
+         1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000,
+     };
+     buckets: [bounds_ns.len]u64 = @splat(0),
+@@ -45,9 +45,58 @@ pub const Spill = struct {
+     disk_free_sampled_at_ns: u64 = 0,
+     restore_seconds: Histogram = .{},
+     write_seconds: Histogram = .{},
++    // The spill service (9007): every write-path decision point is countable (P10).
++    /// persists that wrote nothing, by reason
++    unwritten_below_floor_total: u64 = 0,
++    unwritten_covered_total: u64 = 0,
++    unwritten_no_space_total: u64 = 0,
++    unwritten_full_total: u64 = 0,
++    unwritten_deferred_total: u64 = 0,
++    unwritten_shutdown_total: u64 = 0,
++    /// session files deleted to make room, by reason
++    trim_budget_total: u64 = 0,
++    trim_min_free_total: u64 = 0,
++    /// persist outcomes
++    persist_parks_total: u64 = 0,
++    persist_touches_total: u64 = 0,
++    highwater_parks_total: u64 = 0,
++    /// whole-state parks of all kinds (Store.stats.delta_parks mirrored out)
++    delta_parks_total: u64 = 0,
++    /// the clean-shutdown flush (P5)
++    shutdown_parked_total: u64 = 0,
++    shutdown_unflushed_total: u64 = 0,
+ };
+ 
+ pub const Recovery = enum { recovered, rejected, invalid };
++/// Why a persist wrote nothing (the spill service's refusal reasons; P2, P4, P11).
++pub const Unwritten = enum { below_floor, covered, no_space, full, deferred, shutdown };
++/// Why a session file was trimmed.
++pub const Trim = enum { budget, min_free };
++
++/// Physical bytes available to `dir`'s filesystem (bavail x frsize); null: unreadable (floors then never block).
++pub fn freeBytes(dir: Io.Dir) ?u64 {
++    if (@import("builtin").os.tag != .linux) return null;
++    const Statvfs = extern struct {
++        bsize: u64,
++        frsize: u64,
++        blocks: u64,
++        bfree: u64,
++        bavail: u64,
++        files: u64,
++        ffree: u64,
++        favail: u64,
++        fsid: u64,
++        flag: u64,
++        namemax: u64,
++        spare: [3]u64,
++    };
++    const c = struct {
++        extern "c" fn fstatvfs(fd: c_int, result: *Statvfs) c_int;
++    };
++    var fs: Statvfs = undefined;
++    if (c.fstatvfs(@intCast(dir.handle), &fs) != 0) return null;
++    return std.math.mul(u64, fs.bavail, fs.frsize) catch null;
++}
+ pub const State = struct {
+     io: Io,
+     mutex: Io.Mutex = .init,
+@@ -121,6 +170,37 @@ pub const State = struct {
+         if (begin) s.value.writes_pending += 1 else s.value.writes_pending -= 1;
+     }
+ 
++    /// One persist decision that wrote nothing (P10).
++    pub fn unwritten(s: *State, why: Unwritten) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        switch (why) {
++            .below_floor => s.value.unwritten_below_floor_total +|= 1,
++            .covered => s.value.unwritten_covered_total +|= 1,
++            .no_space => s.value.unwritten_no_space_total +|= 1,
++            .full => s.value.unwritten_full_total +|= 1,
++            .deferred => s.value.unwritten_deferred_total +|= 1,
++            .shutdown => s.value.unwritten_shutdown_total +|= 1,
++        }
++    }
++
++    /// One session file trimmed to honor a floor (P2, P10).
++    pub fn trimmed(s: *State, why: Trim) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        switch (why) {
++            .budget => s.value.trim_budget_total +|= 1,
++            .min_free => s.value.trim_min_free_total +|= 1,
++        }
++    }
++
++    /// One spill-service counter by name: persist/highwater/shutdown outcomes (P10).
++    pub fn note(s: *State, comptime which: enum { persist_parks, persist_touches, highwater_parks, delta_parks, shutdown_parked, shutdown_unflushed }, n: u64) void {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        @field(s.value, @tagName(which) ++ "_total") +|= n;
++    }
++
+     pub fn beginRestore(s: *State) i96 {
+         const start = Io.Clock.awake.now(s.io).toNanoseconds();
+         s.mutex.lockUncancelable(s.io);
+@@ -152,26 +232,7 @@ pub const State = struct {
+         const now = Io.Clock.awake.now(s.io).toNanoseconds();
+         if (now < s.next_free_sample_ns) return;
+         s.next_free_sample_ns = now + 30 * std.time.ns_per_s;
+-        const Statvfs = extern struct {
+-            bsize: u64,
+-            frsize: u64,
+-            blocks: u64,
+-            bfree: u64,
+-            bavail: u64,
+-            files: u64,
+-            ffree: u64,
+-            favail: u64,
+-            fsid: u64,
+-            flag: u64,
+-            namemax: u64,
+-            spare: [3]u64,
+-        };
+-        const c = struct {
+-            extern "c" fn fstatvfs(fd: c_int, result: *Statvfs) c_int;
+-        };
+-        var fs: Statvfs = undefined;
+-        if (c.fstatvfs(@intCast(dir.handle), &fs) != 0) return;
+-        const free: u64 = std.math.mul(u64, fs.bavail, fs.frsize) catch return;
++        const free = freeBytes(dir) orelse return;
+         const sampled: u64 = @intCast(@max(0, Io.Clock.real.now(s.io).toNanoseconds()));
+         s.mutex.lockUncancelable(s.io);
+         defer s.mutex.unlock(s.io);
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index fe6d9d7d..4cd073a3 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -39,6 +39,7 @@ test {
+     _ = reconcile_split;
+     _ = @import("disk_test.zig");
+     _ = @import("store_test.zig");
++    _ = @import("persist_test.zig");
+     _ = @import("store_telemetry_test.zig");
+     if (@import("builtin").os.tag == .linux) _ = @import("store_telemetry_linux_test.zig");
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index e9664ba3..0c84b740 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -13,6 +13,7 @@ const Disk = disk_mod.Disk;
+ const jobs = @import("jobs.zig");
+ const Job = jobs.Job;
+ const miss = @import("store_miss.zig");
++const metrics = @import("session_metrics.zig");
+ 
+ pub const none = prefix.none;
+ 
+@@ -45,6 +46,12 @@ pub const Policy = struct {
+     delta: bool = true,
+     /// parks and restores on the tier thread (settled by the plan)
+     async_io: bool = false,
++    /// persist on keep: every published entry mirrors to the NVMe tier without evicting (9007, P4)
++    persist: bool = false,
++    /// pre-park the LRU tail once bounded_total passes highwater x ram_bytes (P1; 0: off)
++    highwater: f64 = 0,
++    /// cap on persist bytes queued within one save pass; over it a persist defers to eviction (P11; 0: off)
++    inflight_bytes: u64 = 0,
+ };
+ 
+ pub const Extra = struct {
+@@ -93,6 +100,18 @@ pub const Stats = struct {
+     chat_evictions: u64 = 0,
+     park_ns: u64 = 0,
+     restore_ns: u64 = 0,
++    /// the spill service (9007): persist-on-keep outcomes, every decision point countable (P10)
++    persists: u64 = 0,
++    persist_touches: u64 = 0,
++    persist_covered: u64 = 0,
++    persist_below_floor: u64 = 0,
++    persist_no_space: u64 = 0,
++    persist_full: u64 = 0,
++    persist_deferred: u64 = 0,
++    persist_failed: u64 = 0,
++    highwater_parks: u64 = 0,
++    shutdown_parked: u64 = 0,
++    shutdown_unflushed: u64 = 0,
+ };
+ 
+ pub const Store = struct {
+@@ -113,6 +132,8 @@ pub const Store = struct {
+     ram_count: u32 = 0,
+     pending: std.ArrayList(*Job) = .empty,
+     scratch: std.ArrayList(Digest) = .empty,
++    /// logical bytes of persist jobs queued since the last settleAll (the P11 pass cap)
++    pass_bytes: u64 = 0,
+     stats: Stats = .{},
+     /// Entries removed lately, oldest overwritten: a later `find` names them instead of `prompt_changed`.
+     removed: [64]Gone = @splat(.{}),
+@@ -327,6 +348,161 @@ pub const Store = struct {
+         return j;
+     }
+ 
++    /// Mirrors a RAM entry to the NVMe tier without releasing RAM (persist on keep, 9007 P4).
++    /// Every decision comes from the index, in the same order on every rank: dedup touches, a covered
++    /// or below-floor entry skips, the budget and free floors trim LRU files first and then refuse,
++    /// the pass cap defers. A started job guards the entry exactly as a park does (`extra.job`).
++    /// Returns null when nothing was written; the reason is counted (P10).
++    pub fn persist(s: *Store, id: u32) !?*Job {
++        const d = s.disk orelse return error.NoDisk;
++        const e = s.index.get(id);
++        if (!e.ram or e.extra.job != null) return null;
++        if (e.extra.file and d.get(e.key) != null) {
++            d.touch(e.key); // a re-save of a stored key: recency only, no write
++            s.stats.persist_touches += 1;
++            d.metrics.note(.persist_touches, 1);
++            return null;
++        }
++        if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
++            s.stats.persist_covered += 1;
++            d.metrics.unwritten(.covered);
++            return null;
++        }
++        if (!d.accepts(e.pos)) {
++            s.stats.persist_below_floor += 1;
++            d.metrics.unwritten(.below_floor);
++            return null;
++        }
++        if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
++        const page = s.pool.page;
++        const npages = pool_mod.pagesFor(e.pos, page);
++        const j = try s.gpa.create(Job);
++        j.* = .{ .kind = .park, .entry = id, .persist = true };
++        errdefer j.deinit(s.gpa);
++        j.ids = try s.gpa.alloc(i32, e.pos);
++        try s.index.idsOf(id, j.ids);
++        j.lists = try s.familyLists(e.extra.pages, 0, true);
++        j.blobs = try e.extra.bounded.?.vtable.blobs(e.extra.bounded.?.ptr, s.gpa);
++        // whole state, never a delta: the mirror holds self-contained files (P3)
++        j.src = .{ .key = e.key, .base = null, .tag = e.tag, .kind = e.extra.kind, .page = page, .pos = e.pos, .first_page = 0, .npages = npages, .ids = j.ids, .store = s.pages, .fence = try s.pages.fence(), .families = s.pool.layout.families, .pages = j.lists, .blobs = j.blobs, .measure = e.extra.bounded.?.logical_bytes orelse e.extra.bounded.?.vtable.nbytes(e.extra.bounded.?.ptr) };
++        var lay = try d.plan(&j.src); // the exact physical size and logical charge, before any I/O
++        const size = lay.head.total;
++        const charge = lay.head.charge;
++        lay.deinit(d.gpa);
++        var refuse: ?metrics.Unwritten = null;
++        if (charge > d.opts.budget) {
++            refuse = .full; // the entry alone exceeds the tier: nothing is evicted for it
++        } else if (d.used + charge > d.opts.budget) {
++            try s.trimDisk();
++            if (d.used + charge > d.opts.budget) refuse = .no_space;
++        }
++        if (refuse == null and d.opts.min_free_bytes > 0) {
++            var gone: std.ArrayList(Digest) = .empty;
++            defer gone.deinit(s.gpa);
++            if (!try d.trimForFree(size, &gone)) refuse = .no_space;
++            s.forgetFiles(gone.items);
++        }
++        if (refuse == null and s.policy.inflight_bytes > 0 and s.pass_bytes + charge > s.policy.inflight_bytes) {
++            refuse = .deferred; // eviction may still park it later; this pass stops writing
++        }
++        if (refuse) |why| {
++            switch (why) {
++                .full => s.stats.persist_full += 1,
++                .no_space => s.stats.persist_no_space += 1,
++                .deferred => s.stats.persist_deferred += 1,
++                else => unreachable,
++            }
++            d.metrics.unwritten(why);
++            j.deinit(s.gpa);
++            return null;
++        }
++        try s.pending.append(s.gpa, j);
++        errdefer _ = s.pending.pop(); // a job the tier never queued must not stay where settle and deinit wait on it
++        e.extra.job = j;
++        errdefer e.extra.job = null;
++        s.pass_bytes += charge;
++        try s.runner.?.submit(j);
++        return j;
++    }
++
++    /// Highwater pre-park (P1): once the RAM tier passes `highwater x ram_bytes`, mirror the LRU tail
++    /// until the unpersisted bounded bytes fit under `(1 - highwater) x ram_bytes`. Never evicts:
++    /// the write moves off the eviction path, so a later eviction of the same entry is a fast leaveRam.
++    pub fn persistPass(s: *Store) !void {
++        const pol = s.policy;
++        if (!pol.persist or pol.highwater <= 0 or s.disk == null) return;
++        const ram: f64 = @floatFromInt(pol.ram_bytes);
++        const hw: f64 = @min(1.0, pol.highwater);
++        if (@as(f64, @floatFromInt(s.bounded_total)) <= hw * ram) return;
++        var loose: u64 = 0;
++        var id = s.oldest;
++        while (id != none) : (id = s.index.get(id).extra.newer) {
++            const e = s.index.get(id);
++            // a pending mirror job already counts: its file lands at the plan's settle point
++            if (!e.extra.file and e.extra.job == null) {
++                if (e.extra.bounded) |b| loose += b.vtable.nbytes(b.ptr);
++            }
++        }
++        const target: u64 = @intFromFloat(@max(0.0, (1.0 - hw) * ram));
++        id = s.oldest;
++        while (loose > target and id != none) {
++            const next = s.index.get(id).extra.newer;
++            const e = s.index.get(id);
++            if (e.ram and !e.extra.file and e.extra.job == null and e.extra.bounded != null) {
++                const nb = e.extra.bounded.?.vtable.nbytes(e.extra.bounded.?.ptr);
++                if (try s.persist(id) != null) {
++                    s.stats.highwater_parks += 1;
++                    s.disk.?.metrics.note(.highwater_parks, 1);
++                }
++                const after = s.index.get(id);
++                if (after.extra.job != null or after.extra.file) loose -= @min(loose, nb);
++            }
++            id = next;
++        }
++    }
++
++    /// Clean-shutdown flush (P5): mirror every unpersisted RAM entry before the deadline.
++    /// Below-floor and covered entries are skipped (the leaf holds them); entries past the deadline
++    /// are lost and counted — the next boot re-prefills them and `spill_unwritten_total{reason="shutdown"}` says so.
++    pub fn flushAll(s: *Store, deadline_ns: i128) !void {
++        const d = s.disk orelse return;
++        var ids: std.ArrayList(u32) = .empty;
++        defer ids.deinit(s.gpa);
++        var id = s.oldest;
++        while (id != none) : (id = s.index.get(id).extra.newer) {
++            const e = s.index.get(id);
++            if (e.ram and !e.extra.file) try ids.append(s.gpa, id);
++        }
++        var unflushed: u64 = 0;
++        for (ids.items) |eid| {
++            const e = s.index.get(eid);
++            if (!e.ram or e.extra.file) continue; // settled out or mirrored since the walk
++            if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(eid, .any))) continue;
++            if (!d.accepts(e.pos)) {
++                d.metrics.unwritten(.below_floor);
++                unflushed += 1;
++                continue;
++            }
++            if (Io.Clock.awake.now(s.io).toNanoseconds() >= deadline_ns) {
++                d.metrics.unwritten(.shutdown);
++                unflushed += 1;
++                continue;
++            }
++            s.pass_bytes = 0; // each flush write gets its own pass allowance
++            _ = try s.persist(eid);
++            try s.settleAll();
++            if (s.index.get(eid).extra.file) {
++                s.stats.shutdown_parked += 1;
++                d.metrics.note(.shutdown_parked, 1);
++            } else {
++                d.metrics.unwritten(.shutdown);
++                unflushed += 1;
++            }
++        }
++        s.stats.shutdown_unflushed += unflushed;
++        d.metrics.note(.shutdown_unflushed, unflushed);
++    }
++
+     /// Settles a finished job at the plan's point: a park registers its file, a restore returns the bounded state.
+     pub fn settle(s: *Store, j: *Job) !?disk_mod.Restored {
+         s.runner.?.wait(j);
+@@ -343,18 +519,33 @@ pub const Store = struct {
+                 if (j.src.base) |b| d.get(b).?.refs -= 1;
+                 const e = s.index.get(j.entry);
+                 e.extra.job = null;
+-                if (j.err) |err| return err; // the entry stays in RAM; the .tmp is gone
++                if (j.err) |err| {
++                    // a failed mirror is not a failed request: the entry stays in RAM, the .tmp is gone
++                    if (j.persist) {
++                        s.stats.persist_failed += 1;
++                        return null;
++                    }
++                    return err;
++                }
+                 _ = try d.register(&j.src, j.size);
+                 e.extra.file = true;
+                 s.stats.parks += 1;
+-                if (j.src.base != null) s.stats.delta_parks += 1;
++                if (j.src.base != null) {
++                    s.stats.delta_parks += 1;
++                    d.metrics.note(.delta_parks, 1);
++                }
+                 s.stats.park_ns += j.elapsed_ns;
++                if (j.persist) {
++                    s.stats.persists += 1;
++                    d.metrics.note(.persist_parks, 1);
++                }
+                 if (s.policy.skip_covered) {
+                     var m: std.ArrayList(u32) = .empty;
+                     defer m.deinit(s.gpa);
+                     _ = try s.index.members(j.entry, &m, usedOf);
+                     for (m.items) |o| s.index.get(o).extra.covered_by = true;
+                 }
++                if (j.persist) return null; // the mirror holds RAM: no leaveRam, no eviction counted
+                 try s.leaveRam(j.entry);
+                 s.stats.evictions += 1;
+                 try s.trimDisk();
+@@ -381,6 +572,7 @@ pub const Store = struct {
+ 
+     /// Settles every pending job in submission order (one rank, or the plan's "settle all").
+     pub fn settleAll(s: *Store) !void {
++        defer s.pass_bytes = 0; // the persist pass cap restarts with the next plan point
+         while (s.pending.items.len > 0) {
+             if (try s.settle(s.pending.items[0])) |r| {
+                 var rr = r;
+@@ -478,7 +670,12 @@ pub const Store = struct {
+         var gone: std.ArrayList(Digest) = .empty;
+         defer gone.deinit(s.gpa);
+         try d.trim(&gone);
+-        for (gone.items) |k| if (s.index.lookup(k)) |id| {
++        s.forgetFiles(gone.items);
++    }
++
++    /// Index maintenance for deleted files: the file flag clears; a disk-only entry leaves the index.
++    fn forgetFiles(s: *Store, keys: []const Digest) void {
++        for (keys) |k| if (s.index.lookup(k)) |id| {
+             const e = s.index.get(id);
+             e.extra.file = false;
+             if (!e.ram) {
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index c26a2fdb..a27e1790 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -78,6 +78,11 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
+     published = true;
+     errdefer {
+         const extra = &s.index.get(ins.id).extra;
++        // a persist mirror submitted before the failure must land (or fail) before the RAM release:
++        // its job borrows the bounded bytes and leaveRam refuses while a job is pending
++        if (extra.job) |j| {
++            _ = s.settle(j) catch null;
++        }
+         extra.bounded = null;
+         s.bounded_total -= nbytes;
+         // Keep an existing non-RAM entry indexed even if it has no file flag.
+@@ -96,6 +101,12 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
+         }
+         s.stats.saves -= 1;
+     }
++    // Persist on keep (9007, P4): mirror the published entry, then the highwater pass (P1) —
++    // both before trimRam, so an eviction that follows finds the file and takes the fast path.
++    if (s.policy.persist and s.disk != null) {
++        _ = try s.persist(ins.id);
++        try s.persistPass();
++    }
+     try s.trimRam(ins.id);
+     _ = try s.enforce();
+     return ins.id;
