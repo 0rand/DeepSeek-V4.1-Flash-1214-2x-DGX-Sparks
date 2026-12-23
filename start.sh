@@ -30,32 +30,21 @@ DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 
 vision_args=()
-vision_preflight() {
-  local v host part
-  vision_args=()
-  [[ "$VISION" == 1 ]] || return 0
-  [[ "$VISION_ON_WORKER" =~ ^[01]$ ]] || die "VISION_ON_WORKER must be 0 or 1"
-  [[ "$VISION_WARMUP" =~ ^[01]$ ]] || die "VISION_WARMUP must be 0 or 1"
-  [[ "$VISION_MALLOC_TUNING" =~ ^[01]$ ]] || die "VISION_MALLOC_TUNING must be 0 or 1"
-  [[ "$VISION_ADAPTIVE_TOKENS" =~ ^[01]$ ]] || die "VISION_ADAPTIVE_TOKENS must be 0 or 1"
-  [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
-    die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
-  [[ "$VISION_IDLE_UNLOAD_S" =~ ^(0|[1-9][0-9]{0,5})$ ]] || \
-    die "VISION_IDLE_UNLOAD_S must be an integer from 0 to 999999, not $VISION_IDLE_UNLOAD_S"
-  [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
-  for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
-    [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
-  done
-  (( VISION_PORT <= 65535 )) || die "VISION_PORT must be in 1..65535"
-  (( VISION_MAX_IMAGES <= 100 )) || die "VISION_MAX_IMAGES must be in 1..100"
-  (( VISION_MAX_ROWS >= 1024 && VISION_MAX_ROWS <= 110000 )) || die "VISION_MAX_ROWS must be in 1024..110000"
-  [[ -r tools/vision/vision_encoder.py ]] || die "missing tools/vision/vision_encoder.py"
+vision_apply_placement_defaults() {
+  if (( ! ${_VISION_IDLE_UNLOAD_EXPLICIT:-0} )); then
+    VISION_IDLE_UNLOAD_S=$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)
+  fi
   vision_args=(-e "VISION_PRELOAD=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 ))")
   [[ "$VISION_WARMUP" != 1 ]] || vision_args+=(-e VISION_WARMUP=1)
   if [[ "$VISION_WARMUP" == 1 && "$VISION_IDLE_UNLOAD_S" -gt 0 ]]; then
     warn "VISION_WARMUP=1 has no effect while VISION_IDLE_UNLOAD_S>0; set VISION_IDLE_UNLOAD_S=0 to keep the warm-up"
   fi
   [[ "$VISION_MALLOC_TUNING" != 1 ]] || vision_args+=(-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=131072 -e MALLOC_TRIM_THRESHOLD_=131072)
+}
+
+vision_resolve_endpoints() {
+  local host part
+  vision_apply_placement_defaults
   if [[ "$VISION_ON_WORKER" == 1 ]]; then
     if [[ -n "$VISION_ADDR" ]]; then
       VISION_BIND="${VISION_HOST:-${VISION_ADDR%:*}}"
@@ -93,6 +82,64 @@ vision_preflight() {
       die "VISION_HOST ($VISION_BIND) must match VISION_ADDR host ($dial_host) or be 0.0.0.0"
     fi
   fi
+}
+
+vision_resolve_auto() {
+  [[ "$VISION" == 1 && "$VISION_ON_WORKER" == auto ]] || return 0
+  local worker_ip="${LINK_WORKER_ADDR[1]:-$FABRIC_PEER}"
+  if [[ -n "${WORKER_DOWN[1]:-}" || -z "$worker_ip" ]]; then
+    VISION_ON_WORKER=0
+    log "Vision placement (auto): head (worker $(worker_host 1) unreachable or no CX7 worker IP)"
+    vision_resolve_endpoints
+    return 0
+  fi
+  local here_gb="${HERE_GB:-}" worker_gb="${WORKER_GB:-}" delta
+  [[ -n "$here_gb" ]] || here_gb=$(mem_available_gib 2>/dev/null || echo "")
+  [[ -n "$worker_gb" ]] || worker_gb=$(worker 1 "$(declare -f mem_counting mem_available_gib); mem_available_gib" 2>/dev/null || echo "")
+  if ! [[ "$here_gb" =~ ^[0-9]+([.][0-9]+)?$ && "$worker_gb" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    VISION_ON_WORKER=0
+    log "Vision placement (auto): head (could not compare available memory: head=${here_gb:-?}, worker=${worker_gb:-?})"
+    vision_resolve_endpoints
+    return 0
+  fi
+  delta=$(awk -v h="$here_gb" -v w="$worker_gb" 'BEGIN {printf "%.1f", w - h}')
+  if awk -v h="$here_gb" -v w="$worker_gb" -v m="$VISION_AUTO_MARGIN_GIB" 'BEGIN {exit !(w - h + 1e-6 >= m)}'; then
+    VISION_ON_WORKER=1
+    log "Vision placement (auto): worker $(worker_host 1) (${worker_gb} GiB avail vs ${here_gb} GiB here; delta +${delta} GiB >= ${VISION_AUTO_MARGIN_GIB} GiB margin)"
+  else
+    VISION_ON_WORKER=0
+    log "Vision placement (auto): head (${here_gb} GiB avail here vs ${worker_gb} GiB on $(worker_host 1); delta ${delta} GiB < ${VISION_AUTO_MARGIN_GIB} GiB margin)"
+  fi
+  vision_resolve_endpoints
+}
+
+vision_preflight() {
+  local v
+  vision_args=()
+  [[ "$VISION" == 1 ]] || return 0
+  [[ "$VISION_ON_WORKER" =~ ^(0|1|auto)$ ]] || die "VISION_ON_WORKER must be 0, 1, or auto"
+  [[ "$VISION_AUTO_MARGIN_GIB" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+    die "VISION_AUTO_MARGIN_GIB must be a non-negative number, not $VISION_AUTO_MARGIN_GIB"
+  if [[ "$VISION_ON_WORKER" == auto ]]; then
+    [[ -z "$VISION_ADDR" ]] || die "VISION_ON_WORKER=auto cannot be combined with VISION_ADDR (set VISION_ON_WORKER=0 or 1)"
+    [[ -z "${VISION_HOST:-}" ]] || die "VISION_ON_WORKER=auto cannot be combined with VISION_HOST (set VISION_ON_WORKER=0 or 1)"
+  fi
+  [[ "$VISION_WARMUP" =~ ^[01]$ ]] || die "VISION_WARMUP must be 0 or 1"
+  [[ "$VISION_MALLOC_TUNING" =~ ^[01]$ ]] || die "VISION_MALLOC_TUNING must be 0 or 1"
+  [[ "$VISION_ADAPTIVE_TOKENS" =~ ^[01]$ ]] || die "VISION_ADAPTIVE_TOKENS must be 0 or 1"
+  [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
+    die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+  [[ "$VISION_IDLE_UNLOAD_S" =~ ^(0|[1-9][0-9]{0,5})$ ]] || \
+    die "VISION_IDLE_UNLOAD_S must be an integer from 0 to 999999, not $VISION_IDLE_UNLOAD_S"
+  [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
+  for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
+    [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
+  done
+  (( VISION_PORT <= 65535 )) || die "VISION_PORT must be in 1..65535"
+  (( VISION_MAX_IMAGES <= 100 )) || die "VISION_MAX_IMAGES must be in 1..100"
+  (( VISION_MAX_ROWS >= 1024 && VISION_MAX_ROWS <= 110000 )) || die "VISION_MAX_ROWS must be in 1024..110000"
+  [[ -r tools/vision/vision_encoder.py ]] || die "missing tools/vision/vision_encoder.py"
+  [[ "$VISION_ON_WORKER" == auto ]] || vision_resolve_endpoints
 }
 
 # start.lock stays held throughout foreground serving. Serialize sidecar replacements separately.
@@ -212,12 +259,36 @@ start_vision() {
 if [[ "$MODE" == vision ]]; then
   (( $# == 0 )) || die "usage: ./start.sh vision"
   [[ "$VISION" == 1 ]] || die "vision is disabled (VISION=0)"
-  if [[ "$VISION_ON_WORKER" == 1 ]]; then
-    check_workers
-    need_worker 1
-    [[ -n "$VISION_ADDR" ]] || detect_links
+  if [[ "$VISION_ON_WORKER" == auto ]]; then
+    vision_preflight
+    if (( ! DRY )); then
+      running_here || die "rank 0 must be running before restarting vision"
+      r0_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
+      dial=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_ADDR=//p')
+      [[ -n "$dial" ]] || die "rank 0 has a different vision endpoint or vision is off. Run ./start.sh restart"
+      if [[ "${dial%:*}" == localhost || "${dial%:*}" == 127.* ]]; then
+        VISION_ON_WORKER=0
+      else
+        VISION_ON_WORKER=1
+        check_workers
+        need_worker 1
+        detect_links
+      fi
+      vision_resolve_endpoints
+    else
+      check_workers
+      need_worker 1
+      detect_links
+      vision_resolve_auto
+    fi
+  else
+    if [[ "$VISION_ON_WORKER" == 1 ]]; then
+      check_workers
+      need_worker 1
+      [[ -n "$VISION_ADDR" ]] || detect_links
+    fi
+    vision_preflight
   fi
-  vision_preflight
   vision_lock
   if (( ! DRY )); then
     running_here || die "rank 0 must be running before restarting vision"
@@ -385,6 +456,7 @@ if (( ! DRY )); then
   fi
   memguard_start
 fi
+vision_resolve_auto
 
 # ---------------------------------------------------------------- 3. launch
 FG_TMPDIR=""
@@ -783,8 +855,12 @@ fi
 
 if awk -v g="$MEMGUARD_GIB" 'BEGIN {exit !(g > 0)}'; then
   mem_here=$(mem_available_gib)
-  mem_there=$(worker 1 "awk '/^MemAvailable:/ {printf \"%.1f\", \$2 / 1048576}' /proc/meminfo" 2>/dev/null || echo "?")
+  mem_there=$(worker 1 "$(declare -f mem_counting mem_available_gib); mem_available_gib" 2>/dev/null || echo "?")
   log "Memory after load: ${mem_here} GiB available here, ${mem_there} GiB on $(worker_host 1) (memguard floor: $MEMGUARD_GIB GiB)"
+  if [[ "$VISION" == 1 && "$VISION_ON_WORKER" == 0 ]] && \
+     awk -v h="$mem_here" -v w="$mem_there" 'BEGIN {exit !(h ~ /^[0-9]+(\.[0-9]+)?$/ && w ~ /^[0-9]+(\.[0-9]+)?$/ && h < 5.5 && w - h >= 1.5)}'; then
+    warn "Head has ${mem_here} GiB available vs ${mem_there} GiB on $(worker_host 1) while running $VISION_CONTAINER locally; consider VISION_ON_WORKER=auto (or 1) in scripts/local.sh to balance memory under long-context sessions"
+  fi
 fi
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')

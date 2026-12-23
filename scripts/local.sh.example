@@ -56,9 +56,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
-# Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
+# Set VISION_ON_WORKER=auto to place the sidecar on the worker over CX7 whenever the worker has >= VISION_AUTO_MARGIN_GIB
+# more available RAM than the head (e.g. desktop session or gateway on the head), or 1 to always run it on the worker.
+# When resolved to worker, VISION_IDLE_UNLOAD_S automatically defaults to 60 (and skips startup preload) unless set explicitly.
 # VISION=1
-# VISION_ON_WORKER=0
+# VISION_ON_WORKER=0             # 0 (head) | 1 (worker) | auto (pick worker if >= VISION_AUTO_MARGIN_GIB freer)
+# VISION_AUTO_MARGIN_GIB=1.0     # GiB advantage on worker required for VISION_ON_WORKER=auto to offload from head
 # VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
 # VISION_MALLOC_TUNING=1         # 1 (default) passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
 # VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)

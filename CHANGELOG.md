@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-23 (v1.6.1)
+
+- **CUDA graph capture resilience & stream-isolation fix (PR [#314](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/314), `@hackenschere`):**
+  - **Patch `0134` (`0134-cuda-0134-graphs-survive-a-failed-capture.patch`):** Backport of TensorFold `#11378` — a single failed CUDA graph capture keeps already-held graphs active and backs off new capture attempts exponentially (`64 << (failures - 1)` steps, disabling graphs only after `8` consecutive failures) instead of permanently degrading decode speed until restart.
+  - **Patch `0135` (`0135-dsv41-0135-prompt-window-joins-its-prefetches.patch`):** Fixes the root cause of `CUDA_ERROR_STREAM_CAPTURE_ISOLATION (905)` on wide captures (`24`/`32` rows) by joining forked L2 prefetch side streams at the end of `longpf.window` (and calling `dropForks()` on error). Bit-exact.
+- **Automatic vision sidecar placement (`VISION_ON_WORKER=auto`, PR [#313](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/313), `@JesstLe`):**
+  - Supports `VISION_ON_WORKER=auto` (opt-in, default remains `0`) with configurable `VISION_AUTO_MARGIN_GIB=1.0`: compares head vs worker `MemAvailable` after `stop.sh`/`await_memory` and offloads `dsv41-vision` to the worker over CX7 (with `VISION_IDLE_UNLOAD_S=60` and `VISION_PRELOAD=0` unless overridden) when the worker has at least `VISION_AUTO_MARGIN_GIB` more free RAM.
+  - Supports `./start.sh vision` with `VISION_ON_WORKER=auto` by following live rank 0's `TF_DSV41_VISION_ADDR`, unifies post-load `mem_there` reporting via `mem_available_gib`, and adds 3 regression tests in `scripts/test_scripts.py`.
+
 ## 2026-12-23 (v1.6.0)
 
 Integrated 24 verified community PRs (engine patches `0119`–`0132`, vision/config/tooling fixes, and multi-stage BuildKit Dockerfile) plus ported 4× Spark reliability & ops improvements (patch `0133`, vision queue/memory-guard/stager, and RDMA MTU `fleet-doctor.py`), live-verified and stress-tested on `spark1` + `spark2`.
