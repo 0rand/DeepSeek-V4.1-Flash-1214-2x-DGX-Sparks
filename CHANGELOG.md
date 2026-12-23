@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-23 (v1.6.0)
+
+Integrated 24 verified community PRs (engine patches `0119`–`0132`, vision/config/tooling fixes, and multi-stage BuildKit Dockerfile) plus ported 4× Spark reliability & ops improvements (patch `0133`, vision queue/memory-guard/stager, and RDMA MTU `fleet-doctor.py`), live-verified and stress-tested on `spark1` + `spark2`.
+
+- **Engine patches (`zig/patches-upstream/0119`–`0133`):**
+  - **`0119`** (PR [#292](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/292), fixes [#289](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/289), `@lxman`): Backport TensorFold `#9830` `forgetDamaged` and slot growth fix to prevent `NotParkable` crashes on repeated `NotTheEntry` session restores.
+  - **`0120`** (PR [#287](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/287), fixes [#286](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/286), [#279](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/279), `@hackenschere`): Count piece GPU time as prefill so active writers retain `PREFILL_SHARE`.
+  - **`0121`** (PR [#285](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/285), `@olivierzach`): Cancel whole-prompt replay prefill promptly on client disconnect.
+  - **`0122`** (PR [#294](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/294), `@alessio-ds`): Admit slow HTTP body uploads within a bounded `600 s` deadline instead of premature timeout.
+  - **`0123`** (PR [#307](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/307), fixes [#303](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/303), [#304](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/304), [#305](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/305), `@lxman`): Fix forced tool grammar probe, `$ref`/`$defs` resolution, unanchored `pattern` search (preserving closing-tag safety with `[^<]*`), and required-first property ordering.
+  - **`0124`** (PR [#308](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/308), fixes [#296](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/296), `@lxman`): Strip suppressed DSML/tool envelopes under `tool_choice: "none"`.
+  - **`0125`–`0126`** (PR [#274](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/274), fixes [#264](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/264), `@lxman`): Persistent prepared digest cache and opt-in `PREPARED_ONLY=1` boot.
+  - **`0127`** (PR [#261](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/261), `@ldenaeyer`): Opt-in Linux Engram in-place release shard reader & verifier (`ENGRAM-INPLACE.md`).
+  - **`0128`** (PR [#278](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/278), `@NguyenPhan2810`): Single-copy vision sidecar image rows.
+  - **`0129`–`0130`** (PR [#257](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/257), `@npushkarev`): Opt-in FP8 QMMA MoE prefill + BF16 down2 + TC router + persistent 4K workspace (off by default).
+  - **`0131`** (PR [#262](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/262), `@npushkarev`): Bit-exact C=1 decode turbo and DSML orphan parameter recovery.
+  - **`0132`** (PR [#263](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/263), `@npushkarev`): Opt-in `ENGRAM_WKV_FP8=0` plus bit-exact CUDA `_fuse_dec` and `x3seg.rot_in`.
+  - **`0133`** (ported from 4× Spark): Attach trailing `<system-reminder>` blocks to `tool_result` on Anthropic `/v1/messages`.
+- **Scripts, Vision, build, & tooling:**
+  - Exposed `TOOL_GRAMMAR` and default sampling knobs (`TEMPERATURE`, `TOP_P`, `TOP_K`, `MIN_P`, [#312](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/312)), `SESSION_DISK=0` RAM-only session toggle ([#310](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/310)), and opt-in `VISION_ADAPTIVE_TOKENS=1` ([#309](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/309)).
+  - Multi-stage BuildKit `zig/Dockerfile` (`-1.8 GB` image, cached rebuilds, [#280](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/280)), `safetensors backend="pread"` for GB10 64K mmap H2D stalls ([#291](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/291)), parallel rank AOT checks ([#288](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/288)), plain `local.sh` NCCL override forwarding ([#298](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/298)), and `VISION_WARMUP=1` / `VISION_IDLE_UNLOAD_S>0` warning ([#306](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/306)).
+  - Ported vision sidecar listen queue `64`, low-memory guard, standalone `tools/vision/stage_vision_weights.py` (+ tests), `tools/dsml_guard.py` ([#301](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/301)), and bash-subshell + RDMA MTU checks in `scripts/fleet-doctor.py`.
+
 ## 2026-12-20 (v1.5.2)
 
 Root-caused and eliminated `~3.5–5.2 GiB` per Spark (`~7–10 GiB` cluster-wide) of avoidable engine host/GPU memory overhead with **zero Docker/Zig image rebuild**, **100% lossless greedy parity (`6/6` exact SHA-256 hashes)**, and **zero speed regression** (`+7.1%` faster at 128K needle prefill), plus fixed vision lazy-load OOM and `VISION_ON_WORKER=1` memory pressure ([#284](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/284)).
