@@ -122,6 +122,17 @@ def _cache_clear():
     _cache_bytes = 0
 
 
+def _mem_avail_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 999999
+
+
 def _cache_put(key, entry):
     """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
     global _cache_bytes
@@ -129,6 +140,9 @@ def _cache_put(key, entry):
         return
     size = len(entry[3])
     if size > _cache_max_bytes:
+        return
+    if _mem_avail_mib() < 4096:
+        _cache_clear()
         return
     old = _cache.pop(key, None)
     if old is not None:
@@ -547,6 +561,7 @@ class H(socketserver.BaseRequestHandler):
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64  # concurrent burst/startup connections queue here instead of ECONNREFUSED
 
 
 def maybe_unload_idle():
