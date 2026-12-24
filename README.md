@@ -40,6 +40,58 @@ in [`REPORT.md`](REPORT.md).
 
 ---
 
+## Fork build and test results (v1.6.1)
+
+Merged on DragonCave, 2026-12-24 — offline verification; the image build and live
+boot are the next step (handover to Aegathe on Uno's inference).
+
+- **Merge:** `2d5d61c` (parents `44adddd` + `1035d44`), branch `main-0rand-custom`.
+  Follow-up `7b1ac91` extends patch `9007` to set `Disk.metrics` in the
+  `sessions_writes_tier.zig` helper (fixes the `test-sessions-writes-host` compile).
+- **Upstream:** v1.6.0 + v1.6.1 — 17 new engine patches `0119`–`0135` (134 upstream
+  patches total), `VISION_ON_WORKER=auto`, `TEMPERATURE`/`TOP_P`/`TOP_K`/`MIN_P`,
+  `PREPARED_ONLY`/`PREPARED_KEY`, `VISION_ADAPTIVE_TOKENS`, pread shard load,
+  multi-stage BuildKit Dockerfile, CUDA graph capture resilience (`0134`) and
+  prompt-window prefetch join (`0135`).
+- **Patch layer:** 134 upstream (`0001`–`0135`) + our `9001`–`9007` = **141**;
+  fresh `TF_REF` replay **141/141, 0 rejects**; env rule tuple re-measured
+  **`{133, 78, 48, 57}`** (upstream base `{132, 75, 45, 55}`; pre-merge fork
+  `{126, 78, 48, 56}`), negative control failed 31/32 with a planted wrong value.
+- **Offline tests:** `test-dsv41-env-host` 32/32; `test-sessions` 65/65;
+  `test-dsv41-state` 5/5; `test-dsv41-serve-host` 19 pass / 5 skip;
+  `test-dsv41-telemetry-host` 5/5; `test-dsv41-metrics-host` 1/1;
+  `test-dsv41-prepared-host` 58/58; `test-dsv41-prepared-admission-host` 5/5;
+  `test-dsv41-startup-env-host` 54/54; `test-dsv41-wait-reasons-host` 4/4;
+  `test-dsv41-round-prof-host` 10/10; `test-dsv41-stall-host` 34/34;
+  `test-dsv41-serve-line-host` 3/3; `test-sessions-writes-host` 3/3;
+  `test-lane-admit-host` 48/48; `test-lanes-host` 673/674 (1 skipped);
+  `compile-dsv41-device-host` 7/7 steps.
+- **Pre-existing failures (not merge regressions):** `test-lane-api-host`
+  1186/1188 — the two `load_ledger_test` failures reproduce on the pre-merge tip
+  (1185/1187, same two); pristine upstream 1177/1177. `test-dsv41-cuda-host`
+  688/690 — the two failures (`catalog_test`, `launch_bounds_test`) reproduce on
+  pristine upstream (687/689, same two); pre-merge tip 686/686.
+- **Scripts:** `scripts/test_scripts.py` **208/208** (two `SessionDiskToggle`
+  tests adapted to fork defaults: `SESSION_DISK_MIN=8192`, exact
+  `TF_DSV41_SESSION_DISK=` check); `test_systemd_unit.py` 6 OK (3 skipped);
+  `test_vision_malloc.py` 12 OK; `test_fleet_doctor.py` 7 OK;
+  `test_vision_warmup.py` 8 OK; `test_vision_cache.py` 12 OK (fork stub pins
+  `_mem_avail_mib`); `test_vision_load.py` 6 OK (fork stub adds
+  `torch.cuda.is_initialized`); `test_vision_metrics.py` 4 OK;
+  `test_dsml_guard.py` 10 OK; `test_stage_vision_weights.py` 5 OK;
+  `test_pool_settings.py` 5 OK.
+- **Fork invariants kept:** `VISION` gate on `vision_assets_fingerprint` /
+  `vision_code`; `eff_images` / `eff_bias_vl` (`TF_DSV41_BIAS_VL` boolean);
+  `TF_DSV41_SESSION_MARKS`; `VISION_METRICS_PORT=18952`; metrics args/mounts and
+  `VISION_LAUNCHED`/`HEAD_LAUNCHED`; spill knobs (`SESSION_PERSIST`,
+  `SESSION_HIGHWATER`, `SESSION_MIN_FREE_GIB`, `SESSION_KEEP_BUILDS`,
+  `SESSION_FLUSH_S`, `SESSION_INFLIGHT_GIB`, `SESSION_SKIP_COVERED`) and the
+  `SESSION_DISK=0|1` gate.
+- **Pending:** image build (`./scripts/prepare.sh`), boot, census-gate restart
+  check, live spill/vision/metrics verification — see the handover note.
+
+---
+
 ## Fork build and test results (v1.5.2)
 
 Measured on our two DGX Sparks, 2026-12-20 — full report:
