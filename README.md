@@ -87,8 +87,14 @@ boot are the next step (handover to Aegathe on Uno's inference).
   `SESSION_HIGHWATER`, `SESSION_MIN_FREE_GIB`, `SESSION_KEEP_BUILDS`,
   `SESSION_FLUSH_S`, `SESSION_INFLIGHT_GIB`, `SESSION_SKIP_COVERED`) and the
   `SESSION_DISK=0|1` gate.
-- **Pending:** image build (`./scripts/prepare.sh`), boot, census-gate restart
-  check, live spill/vision/metrics verification — see the handover note.
+- **Build/boot (Aegathe, 2026-12-24 16:02):** image
+  `tensorfold-dsv41:dsv41-mul1-tp2-7bc1131d96d3` (141/141 patches, 0 rejects; AOT
+  census 158,753 prefill / 205,470 image programs; ~33 min), boot 145 s, memory
+  4.6/4.8 GiB head/worker, census gate `Ready:` on three evaluations, health 200,
+  chat 82.5 tok/s, vision sidecar up, spill persist-on-keep verified
+  (`spill_persist_parks_total=2`, `session_evictions_total=0`). Caveat:
+  `./start.sh restart` hits the known rank-1 `AddressInUse` race (recovered via
+  stop → 60 s → start); benchy pp figure cache-contaminated.
 
 ---
 
