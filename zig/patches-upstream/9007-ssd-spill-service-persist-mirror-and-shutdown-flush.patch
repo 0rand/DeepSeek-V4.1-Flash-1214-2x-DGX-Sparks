@@ -1,3 +1,16 @@
+diff --git a/zig/sessions_writes_tier.zig b/zig/sessions_writes_tier.zig
+index f16419c8..b92f742c 100644
+--- a/zig/sessions_writes_tier.zig
++++ b/zig/sessions_writes_tier.zig
+@@ -175,7 +175,7 @@ pub const Bench = struct {
+     fn accounted(gpa: std.mem.Allocator, io: std.Io, opts: disk_mod.Options) !*Disk {
+         const d = try gpa.create(Disk);
+         errdefer gpa.destroy(d);
+-        d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = undefined, .staging = try sessions.lanes.Staging.init(gpa, io, @max(2, opts.staging), sessions.lanes.up(opts.chunk)), .lanes = undefined };
++        d.* = .{ .gpa = gpa, .io = io, .opts = opts, .dir = undefined, .staging = try sessions.lanes.Staging.init(gpa, io, @max(2, opts.staging), sessions.lanes.up(opts.chunk)), .lanes = undefined, .metrics = .init(io, opts.budget) };
+         return d;
+     }
+ 
 diff --git a/zig/src/core/telemetry.zig b/zig/src/core/telemetry.zig
 index 33a7f196..b3d139ee 100644
 --- a/zig/src/core/telemetry.zig
