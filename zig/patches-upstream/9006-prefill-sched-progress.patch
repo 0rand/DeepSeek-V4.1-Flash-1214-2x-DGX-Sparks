@@ -1,3 +1,5 @@
+diff --git a/zig/src/core/lane_host_load.zig b/zig/src/core/lane_host_load.zig
+index 301e518c..2845a760 100644
 --- a/zig/src/core/lane_host_load.zig
 +++ b/zig/src/core/lane_host_load.zig
 @@ -2,6 +2,7 @@
@@ -8,7 +10,7 @@
  const Job = LaneHost.Job;
  
  pub const Failure = ledger.reasons.Failure;
-@@ -326,6 +327,7 @@
+@@ -326,6 +327,7 @@ fn requests(h: *const LaneHost) ledger.Requests {
      const state = states(h);
      const progress_ = fillProgress(h);
      const left = progress_.left;
@@ -16,7 +18,7 @@
      return .{
          .running = @intCast(h.admitted.items.len),
          .waiting = @intCast(h.queued.items.len),
-@@ -345,10 +347,23 @@
+@@ -345,10 +347,23 @@ fn requests(h: *const LaneHost) ledger.Requests {
          .paused = state.paused,
          .prefill_total = progress_.total,
          .prefill_processed = progress_.processed,
@@ -40,9 +42,11 @@
  fn countCall(h: *LaneHost, p: *Pass) void {
      if (p.counted_call) return;
      p.counted_call = true;
+diff --git a/zig/src/core/lane_host_load_test.zig b/zig/src/core/lane_host_load_test.zig
+index 82ad661a..21ce0951 100644
 --- a/zig/src/core/lane_host_load_test.zig
 +++ b/zig/src/core/lane_host_load_test.zig
-@@ -410,3 +410,121 @@
+@@ -410,3 +410,121 @@ test "a request holding a lane lowers the free lanes" {
      try std.testing.expectEqual(@as(?u32, 1), watch.free);
      try std.testing.expectEqual(@as(u32, 2), ledger.read().capacity.?.lanes_free);
  }
@@ -164,9 +168,11 @@
 +    try std.testing.expectEqual(@as(?u64, null), q.prefill_sched_done); // pieces ran, but this planner reports none
 +    try std.testing.expectEqual(@as(?u64, 3), pl.done); // (the round did schedule rows)
 +}
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 34d584b8..2ba3b253 100644
 --- a/zig/src/core/lane_rounds.zig
 +++ b/zig/src/core/lane_rounds.zig
-@@ -35,6 +35,9 @@
+@@ -35,6 +35,9 @@ pub const Rounds = struct {
      pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
      /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
      pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, max_tokens: u32, submitted_s: f64 };
@@ -176,19 +182,21 @@
  
      pub const VTable = struct {
          /// An admission pass starts (a lane is free and requests wait).
-@@ -52,6 +55,9 @@
-         left: *const fn (ctx: *anyopaque, key: usize) void,
-         /// After the round: the pieces' seconds and the decode round's (finals included).
-         after: *const fn (ctx: *anyopaque, piece_s: f64, decode_s: f64) void,
+@@ -55,6 +58,9 @@ pub const Rounds = struct {
+         /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
+         /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
+         sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 +        /// Scheduled prefill progress for the load ledger; null: this planner reports none. The host calls it
 +        /// under the host mutex, on any thread: read only state safe there (the family keeps atomics).
 +        progress: ?*const fn (ctx: *anyopaque) ?Progress = null,
      };
  };
  
+diff --git a/zig/src/core/load_ledger.zig b/zig/src/core/load_ledger.zig
+index 283fb667..5030fbd5 100644
 --- a/zig/src/core/load_ledger.zig
 +++ b/zig/src/core/load_ledger.zig
-@@ -30,6 +30,11 @@
+@@ -30,6 +30,11 @@ pub const Requests = struct {
      paused: u32 = 0,
      prefill_total: ?u64 = 0,
      prefill_processed: ?u64 = 0,
@@ -200,9 +208,11 @@
      workset_revision: u64 = 0,
      /// The queued requests by their stored wait reason: they sum to `waiting`.
      waiting_by_reason: [reasons.waits]u32 = @splat(0),
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 712b9229..bf3872c7 100644
 --- a/zig/src/families/deepseek_v41/kv/sched.zig
 +++ b/zig/src/families/deepseek_v41/kv/sched.zig
-@@ -346,6 +346,9 @@
+@@ -346,6 +346,9 @@ pub const Round = struct {
      }
  };
  
@@ -212,7 +222,7 @@
  pub const Planner = struct {
      gpa: std.mem.Allocator,
      s: Settings,
-@@ -373,6 +376,20 @@
+@@ -373,6 +376,20 @@ pub const Planner = struct {
          return p.find(key);
      }
  
@@ -233,7 +243,7 @@
      /// The rows admission prices a prompt's transient at: the smallest adaptive step, else `rows`.
      fn priceRows(p: *const Planner) u64 {
          const a = p.s.adapt orelse return p.s.rows;
-@@ -743,3 +760,28 @@
+@@ -743,3 +760,28 @@ test "oldest reservation respects mark cuts, save points and decode fairness" {
      try p.plan(null, &out, &finals);
      try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 848, .end = 1360, .save = false }}, out.items);
  }
@@ -262,9 +272,11 @@
 +    }
 +    try std.testing.expectEqual(@as(?Progress, null), p.prefillProgress());
 +}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 8cdd5d76..cd50ffb9 100644
 --- a/zig/src/families/deepseek_v41/sched_host.zig
 +++ b/zig/src/families/deepseek_v41/sched_host.zig
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,10 @@ pub const SchedHost = struct {
      want: u32 = 0,
      /// this admission pass's refusal words (the lane host sends them after the pass; reset when the next begins)
      said: std.heap.ArenaAllocator,
@@ -275,16 +287,16 @@
  
      pub fn init(gpa: std.mem.Allocator, io: std.Io, gt: *target.GpuTarget, s: sched.Settings) SchedHost {
          return .{ .gpa = gpa, .io = io, .p = sched.Planner.init(gpa, s), .gt = gt, .said = .init(gpa) };
-@@ -58,7 +62,7 @@
+@@ -58,7 +62,7 @@ pub const SchedHost = struct {
      }
  
      pub fn rounds(h: *SchedHost) api.Rounds {
--        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
-+        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .progress = progress } };
+-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync } };
++        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync, .progress = progress } };
      }
  
      pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
-@@ -191,6 +195,15 @@
+@@ -191,6 +195,15 @@ pub const SchedHost = struct {
          const h = self(ctx);
          h.admits.clearRetainingCapacity(); // admitted streams that never began left through `left`
          try h.p.plan(h.memory(), &h.pieces, &h.finals);
@@ -300,7 +312,7 @@
          pieces.clearRetainingCapacity();
          finals.clearRetainingCapacity();
          for (h.pieces.items) |x| try pieces.append(h.gpa, .{ .key = x.key, .start = x.start, .end = x.end, .save = x.save, .run = x.run });
-@@ -198,6 +211,15 @@
+@@ -198,6 +211,15 @@ pub const SchedHost = struct {
          h.logPrefill();
      }
  
@@ -316,9 +328,11 @@
      fn left(ctx: *anyopaque, key: usize) void {
          const h = self(ctx);
          _ = h.admits.remove(key);
+diff --git a/zig/src/server/load_metrics.zig b/zig/src/server/load_metrics.zig
+index e192420c..8265753f 100644
 --- a/zig/src/server/load_metrics.zig
 +++ b/zig/src/server/load_metrics.zig
-@@ -53,6 +53,8 @@
+@@ -53,6 +53,8 @@ pub fn render(w: *std.Io.Writer, s: ledger.Snapshot, id: Identity) !void {
          try w.print("{s}stream_states{{state=\"paused\"}} {d}\n", .{ prefix, r.paused });
          if (r.prefill_total) |total| try gauge(w, "prefill_total_tokens", "gauge", "Logical prompt tokens in the reported foreground workset.", total);
          if (r.prefill_processed) |processed| try gauge(w, "prefill_processed_tokens", "gauge", "Logical prompt tokens processed in the reported foreground workset.", processed);
@@ -327,7 +341,7 @@
          try gauge(w, "prefill_workset_revision", "counter", "Revision of the foreground workset composition.", r.workset_revision);
          try gauge(w, "restore_fallbacks_total", "counter", "Requests whose saved prefix could not be restored: they prefilled from zero and were served.", r.restore_fallbacks);
          try gauge(w, "waiting_prompt_tokens", "gauge", "Prompt tokens of the queued requests, before any kept prefix restores part of them.", r.waiting_prompt_tokens);
-@@ -155,6 +157,8 @@
+@@ -155,6 +157,8 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
          const progress = try json.newObject(a);
          try progress.put(a, "total_tokens", if (r.prefill_total) |n| try json.intValue(a, n) else .null);
          try progress.put(a, "processed_tokens", if (r.prefill_processed) |n| try json.intValue(a, n) else .null);
@@ -336,9 +350,11 @@
          try progress.put(a, "left_tokens", if (r.filling_left) |n| try json.intValue(a, n) else .null);
          try progress.put(a, "workset_revision", try json.intValue(a, r.workset_revision));
          try o.put(a, "prefill_progress", .{ .object = progress });
+diff --git a/zig/src/server/load_metrics_test.zig b/zig/src/server/load_metrics_test.zig
+index c425ee83..428ce34e 100644
 --- a/zig/src/server/load_metrics_test.zig
 +++ b/zig/src/server/load_metrics_test.zig
-@@ -162,3 +162,35 @@
+@@ -162,3 +162,35 @@ test "open connections exports gauge name, type and admitted count" {
      }
      try std.testing.expect(help and gauge_type and sample);
  }

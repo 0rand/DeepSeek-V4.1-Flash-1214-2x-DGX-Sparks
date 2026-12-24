@@ -545,10 +545,10 @@ index b563af59..43292b67 100644
  
      /// The words the cache names this request's states by.
 diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
-index cbfba02f..a53ad102 100644
+index f6f459ae..34d584b8 100644
 --- a/zig/src/core/lane_rounds.zig
 +++ b/zig/src/core/lane_rounds.zig
-@@ -139,6 +139,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+@@ -143,6 +143,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
          return true;
      };
      const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
@@ -556,7 +556,7 @@ index cbfba02f..a53ad102 100644
      if (h.core.cfg.piece_runs and h.core.backend.vtable.pieces != null) {
          // bounded calls for the round's pieces; a failed batch drops each affected job once
          var list: [16]lanes.backend.Backend.Piece = undefined;
-@@ -156,7 +157,10 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+@@ -160,7 +161,10 @@ fn round(h: *LaneHost, rd: Rounds) bool {
                  jobs[n] = job;
                  n += 1;
              }
@@ -568,7 +568,7 @@ index cbfba02f..a53ad102 100644
                  ends.failed(h, e);
                  for (jobs[0..n], 0..) |job, i| {
                      const seen = for (jobs[0..i]) |previous| {
-@@ -171,12 +175,16 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+@@ -175,10 +179,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
          did = true;
          const job: *Job = @ptrFromInt(piece.key);
          if (job.stream.finished) continue;
@@ -582,6 +582,11 @@ index cbfba02f..a53ad102 100644
 -        };
 +        }
      }
+     // A piece beside decoders: wait for its GPU work before t1, or the decode step would wait for it and the
+     // piece's time would count as decode_s: the fair-share debt would never build. A failure is only logged
+@@ -187,6 +194,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
+     };
      const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
 +    if (piece_ran) load.roundBusy(h, @intCast(@max(0, t1 - t0)));
      // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after

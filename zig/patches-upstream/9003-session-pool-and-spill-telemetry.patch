@@ -569,7 +569,7 @@ index 410443cc..c791ecab 100644
  }
  
 diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
-index 85ee2c48..cc3c3cc1 100644
+index 2d43203e..f4e564d8 100644
 --- a/zig/src/sessions/pool.zig
 +++ b/zig/src/sessions/pool.zig
 @@ -64,6 +64,24 @@ pub const Origin = struct {
@@ -597,7 +597,7 @@ index 85ee2c48..cc3c3cc1 100644
  /// One slot's page table: logical page i -> physical page; the device tables follow through the dirty range.
  pub const Slot = struct {
      pool: *Pool,
-@@ -257,6 +275,9 @@ pub const Pool = struct {
+@@ -260,6 +278,9 @@ pub const Pool = struct {
      slot_refs: []u16,
      /// pages held by something and by no slot (session entries alone): what parking can free
      entry_only: u32 = 0,
@@ -607,7 +607,7 @@ index 85ee2c48..cc3c3cc1 100644
      slots: std.ArrayList(*Slot) = .empty,
  
      pub fn init(gpa: std.mem.Allocator, layout: Layout, tokens: u64, world: u32, rank: u32) Error!Pool {
-@@ -281,6 +302,9 @@ pub const Pool = struct {
+@@ -284,6 +305,9 @@ pub const Pool = struct {
              .refs = &.{},
              .slot_refs = &.{},
          };
@@ -617,7 +617,7 @@ index 85ee2c48..cc3c3cc1 100644
          errdefer p.deinit();
          for (0..world) |r| p.free[r] = try FreeSet.init(gpa, npages / world);
          p.refs = try gpa.alloc(u16, npages);
-@@ -331,8 +355,14 @@ pub const Pool = struct {
+@@ -334,8 +358,14 @@ pub const Pool = struct {
          p.slot_refs[pg] = s1;
          const was = r0 > 0 and s0 == 0;
          const now = r1 > 0 and s1 == 0;
@@ -634,7 +634,7 @@ index 85ee2c48..cc3c3cc1 100644
      }
  
      /// One holder lets go (slot: from a slot's table); the page returns to its free set when nobody holds it.
-@@ -423,6 +453,35 @@ pub const Pool = struct {
+@@ -426,6 +456,35 @@ pub const Pool = struct {
      pub fn entryOnlyBytes(p: *const Pool) u64 {
          return @as(u64, p.entry_only) * p.layout.pageBytes(p.world);
      }
@@ -670,250 +670,6 @@ index 85ee2c48..cc3c3cc1 100644
  };
  
  test "residues, holders, quotas and the device tables" {
-diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
-index 3306a4aa..fe6d9d7d 100644
---- a/zig/src/sessions/sessions.zig
-+++ b/zig/src/sessions/sessions.zig
-@@ -19,6 +19,7 @@ pub const restore = @import("restore.zig");
- pub const store = @import("store.zig");
- pub const Store = store.Store;
- pub const reconcile_split = @import("reconcile_split.zig");
-+pub const session_metrics = @import("session_metrics.zig");
- 
- test {
-     _ = @import("restore.zig");
-@@ -38,4 +39,6 @@ test {
-     _ = reconcile_split;
-     _ = @import("disk_test.zig");
-     _ = @import("store_test.zig");
-+    _ = @import("store_telemetry_test.zig");
-+    if (@import("builtin").os.tag == .linux) _ = @import("store_telemetry_linux_test.zig");
- }
-diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index 4bec3456..44279cf2 100644
---- a/zig/src/sessions/store.zig
-+++ b/zig/src/sessions/store.zig
-@@ -82,6 +82,10 @@ pub const Stats = struct {
-     dups: u64 = 0,
-     hits_ram: u64 = 0,
-     hits_disk: u64 = 0,
-+    /// Full family resumes, after bounded state/history installation and rank agreement.
-+    resumes_ram: u64 = 0,
-+    resumes_nvme: u64 = 0,
-+    evictions: u64 = 0,
-     parks: u64 = 0,
-     delta_parks: u64 = 0,
-     drops: u64 = 0,
-@@ -196,6 +200,8 @@ pub const Store = struct {
-     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
-     pub const save = @import("store_ram.zig").save;
-     pub const restoreRam = @import("store_ram.zig").restoreRam;
-+    pub const telemetrySnapshot = @import("store_ram.zig").telemetrySnapshot;
-+    pub const recordResume = @import("store_ram.zig").recordResume;
- 
-     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.
-     pub fn historyOf(s: *Store, id: u32, given: ?[]const i32, out: []i32) !void {
-@@ -220,7 +226,10 @@ pub const Store = struct {
-         if (!e.extra.file) return error.NotOnDisk;
-         if (slot.len != 0) return error.SlotNotEmpty;
-         const over = slot.over;
--        try slot.ensure(e.pos);
-+        slot.ensure(e.pos) catch |err| {
-+            if (err == error.PoolExhausted or err == error.PastCapacity) d.recordLoadUnfit();
-+            return err;
-+        };
-         errdefer {
-             _ = slot.truncate(0) catch unreachable;
-             slot.over = over;
-@@ -280,6 +289,7 @@ pub const Store = struct {
-         if (!e.ram or e.extra.job != null) return error.NotParkable;
-         if (e.extra.file and d.get(e.key) != null) {
-             try s.leaveRam(id);
-+            s.stats.evictions += 1;
-             return null;
-         }
-         if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
-@@ -346,6 +356,7 @@ pub const Store = struct {
-                     for (m.items) |o| s.index.get(o).extra.covered_by = true;
-                 }
-                 try s.leaveRam(j.entry);
-+                s.stats.evictions += 1;
-                 try s.trimDisk();
-                 return null;
-             },
-@@ -431,10 +442,12 @@ pub const Store = struct {
-     pub fn evict(s: *Store, id: u32) !?*Job {
-         const e = s.index.get(id);
-         if (e.extra.job != null) return null;
-+        const ram = e.ram;
-         if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
-             const pos = e.pos;
-             const key = e.key;
-             try s.drop(id);
-+            s.stats.evictions += @intFromBool(ram);
-             miss.note(s, pos, key, .not_kept);
-             s.stats.covered_drops += 1;
-             return null;
-@@ -445,6 +458,7 @@ pub const Store = struct {
-             return if (s.policy.async_io) j else null;
-         };
-         try s.drop(id);
-+        s.stats.evictions += @intFromBool(ram);
-         return null;
-     }
- 
-diff --git a/zig/src/sessions/store_failure_test.zig b/zig/src/sessions/store_failure_test.zig
-index 67333441..ae6f7c80 100644
---- a/zig/src/sessions/store_failure_test.zig
-+++ b/zig/src/sessions/store_failure_test.zig
-@@ -76,6 +76,19 @@ fn consistent(s: *sm.Store) !void {
-         live += 1;
-     };
-     try std.testing.expectEqual(count, live);
-+    const snapshot = s.telemetrySnapshot();
-+    try std.testing.expectEqual(@as(u64, count), snapshot.ram_entries);
-+    try std.testing.expectEqual(bytes, snapshot.ram_bounded_bytes);
-+    var physical: u64 = 0;
-+    var reclaimable: u64 = 0;
-+    for (s.pool.refs, s.pool.slot_refs, 0..) |refs, slots, pg| if (refs > 0 and slots == 0) {
-+        reclaimable += s.pool.page;
-+        for (s.pool.layout.families) |family| {
-+            if (!family.split or s.pool.owns(@intCast(pg))) physical += family.pageBytes(s.pool.page);
-+        }
-+    };
-+    try std.testing.expectEqual(physical, snapshot.ram_kv_bytes);
-+    try std.testing.expectEqual(reclaimable, s.pool.census().reclaimable);
- }
- fn saveFailure(existing: bool, trim: bool, offset: usize) !bool {
-     var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
-@@ -198,9 +211,13 @@ fn restoreFailure(copy: bool) !void {
-     try std.testing.expectEqual(free, pool.freePages());
-     try std.testing.expectEqual(available, pool.available());
-     for (s.entry(id).extra.pages) |pg| try std.testing.expectEqual(@as(u16, 1), pool.holders(pg));
-+    try std.testing.expectEqual(@as(u64, 0), s.telemetrySnapshot().resumes_ram_total);
-+    try consistent(&s);
-     bytes.fail = false;
-     _ = try s.restoreRam(id, retry);
-     try std.testing.expectEqual(@as(u32, 2), retry.len);
-+    s.recordResume(id, true);
-+    try std.testing.expectEqual(@as(u64, 1), s.telemetrySnapshot().resumes_ram_total);
-     _ = try retry.releaseAll();
-     try std.testing.expectEqual(free, pool.freePages());
-     try std.testing.expectEqual(@as(usize, 0), b.released);
-@@ -237,7 +254,15 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
-     defer pool.deinit();
-     var bytes: Bytes = .{};
-     // an index without files: neither job runs, so the tier's staging, lanes and directory are never touched
--    var d: dm.Disk = .{ .gpa = a, .io = std.testing.io, .opts = .{ .root = "", .compat = @splat(0) }, .dir = undefined, .staging = undefined, .lanes = undefined };
-+    var d: dm.Disk = .{
-+        .gpa = a,
-+        .io = std.testing.io,
-+        .opts = .{ .root = "", .compat = @splat(0) },
-+        .dir = undefined,
-+        .staging = undefined,
-+        .lanes = undefined,
-+        .metrics = .init(std.testing.io, 64 << 30),
-+    };
-     defer {
-         d.recs.deinit(a);
-         d.by_key.deinit(a);
-@@ -280,4 +305,9 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
-     try std.testing.expectEqual(@as(usize, 0), restores);
-     try std.testing.expectEqual(@as(usize, 0), parks);
-     try std.testing.expect(!marked);
-+    const telemetry = d.telemetrySnapshot();
-+    try std.testing.expectEqual(@as(u64, 0), telemetry.restores_active);
-+    try std.testing.expectEqual(@as(u64, 0), telemetry.writes_pending);
-+    try std.testing.expectEqual(@as(u64, 0), telemetry.loaded_total);
-+    try std.testing.expectEqual(@as(u64, 0), telemetry.load_unfit_total);
- }
-diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
-index cb3e2dd4..c26a2fdb 100644
---- a/zig/src/sessions/store_ram.zig
-+++ b/zig/src/sessions/store_ram.zig
-@@ -6,6 +6,42 @@ const miss = @import("store_miss.zig");
- const Store = sm.Store;
- const Bounded = sm.Bounded;
- 
-+/// Fixed CPU-only retained-session census, mapped by value to core.telemetry.Session by the family.
-+pub const Snapshot = struct {
-+    ram_entries: u64,
-+    ram_bounded_bytes: u64,
-+    ram_kv_bytes: u64,
-+    resumes_ram_total: u64,
-+    resumes_nvme_total: u64,
-+    evictions_total: u64,
-+    drops_total: u64,
-+    covered_drops_total: u64,
-+};
-+
-+/// Read only on the store/pool owner thread: no entry walk, allocation, GPU or filesystem access.
-+pub fn telemetrySnapshot(s: *const Store) Snapshot {
-+    return .{
-+        .ram_entries = s.ram_count,
-+        .ram_bounded_bytes = s.bounded_total,
-+        .ram_kv_bytes = s.pool.entryOnlyPhysicalBytes(),
-+        .resumes_ram_total = s.stats.resumes_ram,
-+        .resumes_nvme_total = s.stats.resumes_nvme,
-+        .evictions_total = s.stats.evictions,
-+        .drops_total = s.stats.drops,
-+        .covered_drops_total = s.stats.covered_drops,
-+    };
-+}
-+
-+/// Commit once after the family installed all state and completed rank agreement; physical restore is not a resume.
-+pub fn recordResume(s: *Store, id: u32, ram: bool) void {
-+    if (ram) {
-+        s.stats.resumes_ram += 1;
-+    } else {
-+        s.stats.resumes_nvme += 1;
-+        if (s.disk) |d| d.recordLogicalRestore(@intCast(s.entry(id).pos));
-+    }
-+}
-+
- // Success transfers bounded; failure rolls back this publication, leaves ownership and may retain older evictions.
- pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32, kind: u32) !?u32 {
-     if (ids.len == 0) return error.EmptyEntry;
-diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
-index 03d408d5..278c5c77 100644
---- a/zig/src/sessions/store_test.zig
-+++ b/zig/src/sessions/store_test.zig
-@@ -106,6 +106,8 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
-     var tier: []const u8 = "fresh";
-     var from: u32 = 0;
-     if (try r.store.find(1, ids)) |hit| {
-+        const resumes = r.store.telemetrySnapshot();
-+        const loaded = r.disk.telemetrySnapshot().loaded_total;
-         if (hit.ram) {
-             const b = try r.store.restoreRam(hit.id, s);
-             try testing.expectEqual(@as(u64, 3000), b.vtable.nbytes(b.ptr));
-@@ -118,6 +120,11 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
-             tier = "disk";
-         }
-         try r.check(s, chat, hit.pos);
-+        // Reading pages and bounded blobs is not a successful family resume until its final commit.
-+        try testing.expectEqual(resumes.resumes_ram_total, r.store.telemetrySnapshot().resumes_ram_total);
-+        try testing.expectEqual(resumes.resumes_nvme_total, r.store.telemetrySnapshot().resumes_nvme_total);
-+        try testing.expectEqual(loaded, r.disk.telemetrySnapshot().loaded_total);
-+        r.store.recordResume(hit.id, hit.ram);
-         from = @intCast(hit.pos / page);
-     }
-     try s.ensure(ids.len);
-@@ -162,6 +169,14 @@ fn scenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, asy
-     // chat 1's newest turn restores through its two files, bit for bit
-     try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a[0 .. 15 * page]));
-     try testing.expectEqual(@as(u64, 3), st.hits_disk);
-+    const restored = r.disk.telemetrySnapshot();
-+    try testing.expectEqual(@as(u64, 3), restored.loaded_total);
-+    try testing.expectEqual(@as(u64, 8 * page + 3 + 6 * page + 12 * page + 40), restored.loaded_tokens_total);
-+    try testing.expectEqual(@as(u64, 3), r.store.telemetrySnapshot().resumes_nvme_total);
-+    try testing.expectEqual(@as(u64, 1), r.store.telemetrySnapshot().resumes_ram_total);
-+    try testing.expectEqual(@as(u64, 0), restored.restores_active);
-+    try testing.expectEqual(@as(u64, 0), restored.writes_pending);
-+    try testing.expect(restored.loaded_bytes_total > 0);
-     try trace.appendSlice(gpa, &.{ st.parks, st.delta_parks, st.drops, st.covered_drops, st.hits_ram, st.hits_disk, r.pool.freePages(), r.pool.entry_only });
-     var id = r.store.oldest;
-     while (id != store_mod.none) : (id = r.store.entry(id).extra.newer) for (r.store.entry(id).extra.pages) |pg| try trace.append(gpa, pg);
 diff --git a/zig/src/sessions/session_metrics.zig b/zig/src/sessions/session_metrics.zig
 new file mode 100644
 index 00000000..7653c371
@@ -1105,6 +861,212 @@ index 00000000..7653c371
 +fn elapsed(io: Io, start: i96) u64 {
 +    return @intCast(@max(0, Io.Clock.awake.now(io).toNanoseconds() - start));
 +}
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa..fe6d9d7d 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -19,6 +19,7 @@ pub const restore = @import("restore.zig");
+ pub const store = @import("store.zig");
+ pub const Store = store.Store;
+ pub const reconcile_split = @import("reconcile_split.zig");
++pub const session_metrics = @import("session_metrics.zig");
+ 
+ test {
+     _ = @import("restore.zig");
+@@ -38,4 +39,6 @@ test {
+     _ = reconcile_split;
+     _ = @import("disk_test.zig");
+     _ = @import("store_test.zig");
++    _ = @import("store_telemetry_test.zig");
++    if (@import("builtin").os.tag == .linux) _ = @import("store_telemetry_linux_test.zig");
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 7434d741..9c271498 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -82,6 +82,10 @@ pub const Stats = struct {
+     dups: u64 = 0,
+     hits_ram: u64 = 0,
+     hits_disk: u64 = 0,
++    /// Full family resumes, after bounded state/history installation and rank agreement.
++    resumes_ram: u64 = 0,
++    resumes_nvme: u64 = 0,
++    evictions: u64 = 0,
+     parks: u64 = 0,
+     delta_parks: u64 = 0,
+     drops: u64 = 0,
+@@ -196,6 +200,8 @@ pub const Store = struct {
+     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
+     pub const save = @import("store_ram.zig").save;
+     pub const restoreRam = @import("store_ram.zig").restoreRam;
++    pub const telemetrySnapshot = @import("store_ram.zig").telemetrySnapshot;
++    pub const recordResume = @import("store_ram.zig").recordResume;
+ 
+     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.
+     pub fn historyOf(s: *Store, id: u32, given: ?[]const i32, out: []i32) !void {
+@@ -220,7 +226,10 @@ pub const Store = struct {
+         if (!e.extra.file) return error.NotOnDisk;
+         if (slot.len != 0) return error.SlotNotEmpty;
+         const over = slot.over;
+-        try slot.ensure(e.pos);
++        slot.ensure(e.pos) catch |err| {
++            if (err == error.PoolExhausted or err == error.PastCapacity) d.recordLoadUnfit();
++            return err;
++        };
+         errdefer {
+             _ = slot.truncate(0) catch unreachable;
+             slot.over = over;
+@@ -280,6 +289,7 @@ pub const Store = struct {
+         if (!e.ram or e.extra.job != null) return error.NotParkable;
+         if (e.extra.file and d.get(e.key) != null) {
+             try s.leaveRam(id);
++            s.stats.evictions += 1;
+             return null;
+         }
+         if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
+@@ -346,6 +356,7 @@ pub const Store = struct {
+                     for (m.items) |o| s.index.get(o).extra.covered_by = true;
+                 }
+                 try s.leaveRam(j.entry);
++                s.stats.evictions += 1;
+                 try s.trimDisk();
+                 return null;
+             },
+@@ -444,10 +455,12 @@ pub const Store = struct {
+     pub fn evict(s: *Store, id: u32) !?*Job {
+         const e = s.index.get(id);
+         if (e.extra.job != null) return null;
++        const ram = e.ram;
+         if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
+             const pos = e.pos;
+             const key = e.key;
+             try s.drop(id);
++            s.stats.evictions += @intFromBool(ram);
+             miss.note(s, pos, key, .not_kept);
+             s.stats.covered_drops += 1;
+             return null;
+@@ -458,6 +471,7 @@ pub const Store = struct {
+             return if (s.policy.async_io) j else null;
+         };
+         try s.drop(id);
++        s.stats.evictions += @intFromBool(ram);
+         return null;
+     }
+ 
+diff --git a/zig/src/sessions/store_failure_test.zig b/zig/src/sessions/store_failure_test.zig
+index 9d4812d4..445cfd2c 100644
+--- a/zig/src/sessions/store_failure_test.zig
++++ b/zig/src/sessions/store_failure_test.zig
+@@ -76,6 +76,19 @@ fn consistent(s: *sm.Store) !void {
+         live += 1;
+     };
+     try std.testing.expectEqual(count, live);
++    const snapshot = s.telemetrySnapshot();
++    try std.testing.expectEqual(@as(u64, count), snapshot.ram_entries);
++    try std.testing.expectEqual(bytes, snapshot.ram_bounded_bytes);
++    var physical: u64 = 0;
++    var reclaimable: u64 = 0;
++    for (s.pool.refs, s.pool.slot_refs, 0..) |refs, slots, pg| if (refs > 0 and slots == 0) {
++        reclaimable += s.pool.page;
++        for (s.pool.layout.families) |family| {
++            if (!family.split or s.pool.owns(@intCast(pg))) physical += family.pageBytes(s.pool.page);
++        }
++    };
++    try std.testing.expectEqual(physical, snapshot.ram_kv_bytes);
++    try std.testing.expectEqual(reclaimable, s.pool.census().reclaimable);
+ }
+ fn saveFailure(existing: bool, trim: bool, offset: usize) !bool {
+     var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
+@@ -198,9 +211,13 @@ fn restoreFailure(copy: bool) !void {
+     try std.testing.expectEqual(free, pool.freePages());
+     try std.testing.expectEqual(available, pool.available());
+     for (s.entry(id).extra.pages) |pg| try std.testing.expectEqual(@as(u16, 1), pool.holders(pg));
++    try std.testing.expectEqual(@as(u64, 0), s.telemetrySnapshot().resumes_ram_total);
++    try consistent(&s);
+     bytes.fail = false;
+     _ = try s.restoreRam(id, retry);
+     try std.testing.expectEqual(@as(u32, 2), retry.len);
++    s.recordResume(id, true);
++    try std.testing.expectEqual(@as(u64, 1), s.telemetrySnapshot().resumes_ram_total);
+     _ = try retry.releaseAll();
+     try std.testing.expectEqual(free, pool.freePages());
+     try std.testing.expectEqual(@as(usize, 0), b.released);
+@@ -237,7 +254,15 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
+     defer pool.deinit();
+     var bytes: Bytes = .{};
+     // an index without files: neither job runs, so the tier's staging, lanes and directory are never touched
+-    var d: dm.Disk = .{ .gpa = a, .io = std.testing.io, .opts = .{ .root = "", .compat = @splat(0) }, .dir = undefined, .staging = undefined, .lanes = undefined };
++    var d: dm.Disk = .{
++        .gpa = a,
++        .io = std.testing.io,
++        .opts = .{ .root = "", .compat = @splat(0) },
++        .dir = undefined,
++        .staging = undefined,
++        .lanes = undefined,
++        .metrics = .init(std.testing.io, 64 << 30),
++    };
+     defer {
+         d.recs.deinit(a);
+         d.by_key.deinit(a);
+@@ -280,6 +305,11 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
+     try std.testing.expectEqual(@as(usize, 0), restores);
+     try std.testing.expectEqual(@as(usize, 0), parks);
+     try std.testing.expect(!marked);
++    const telemetry = d.telemetrySnapshot();
++    try std.testing.expectEqual(@as(u64, 0), telemetry.restores_active);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.writes_pending);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.loaded_total);
++    try std.testing.expectEqual(@as(u64, 0), telemetry.load_unfit_total);
+ }
+ 
+ test "failed restore cleanup follows entry identity and never drops an unrelated divergent id" {
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4..c26a2fdb 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -6,6 +6,42 @@ const miss = @import("store_miss.zig");
+ const Store = sm.Store;
+ const Bounded = sm.Bounded;
+ 
++/// Fixed CPU-only retained-session census, mapped by value to core.telemetry.Session by the family.
++pub const Snapshot = struct {
++    ram_entries: u64,
++    ram_bounded_bytes: u64,
++    ram_kv_bytes: u64,
++    resumes_ram_total: u64,
++    resumes_nvme_total: u64,
++    evictions_total: u64,
++    drops_total: u64,
++    covered_drops_total: u64,
++};
++
++/// Read only on the store/pool owner thread: no entry walk, allocation, GPU or filesystem access.
++pub fn telemetrySnapshot(s: *const Store) Snapshot {
++    return .{
++        .ram_entries = s.ram_count,
++        .ram_bounded_bytes = s.bounded_total,
++        .ram_kv_bytes = s.pool.entryOnlyPhysicalBytes(),
++        .resumes_ram_total = s.stats.resumes_ram,
++        .resumes_nvme_total = s.stats.resumes_nvme,
++        .evictions_total = s.stats.evictions,
++        .drops_total = s.stats.drops,
++        .covered_drops_total = s.stats.covered_drops,
++    };
++}
++
++/// Commit once after the family installed all state and completed rank agreement; physical restore is not a resume.
++pub fn recordResume(s: *Store, id: u32, ram: bool) void {
++    if (ram) {
++        s.stats.resumes_ram += 1;
++    } else {
++        s.stats.resumes_nvme += 1;
++        if (s.disk) |d| d.recordLogicalRestore(@intCast(s.entry(id).pos));
++    }
++}
++
+ // Success transfers bounded; failure rolls back this publication, leaves ownership and may retain older evictions.
+ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32, kind: u32) !?u32 {
+     if (ids.len == 0) return error.EmptyEntry;
 diff --git a/zig/src/sessions/store_telemetry_linux_test.zig b/zig/src/sessions/store_telemetry_linux_test.zig
 new file mode 100644
 index 00000000..45a89425
@@ -1357,3 +1319,43 @@ index 00000000..2fd43ee6
 +    try t.expectEqual(@as(u64, 0), empty.reclaimable);
 +    try t.expectEqual(@as(u32, 12), pool.available());
 +}
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 03d408d5..278c5c77 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -106,6 +106,8 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
+     var tier: []const u8 = "fresh";
+     var from: u32 = 0;
+     if (try r.store.find(1, ids)) |hit| {
++        const resumes = r.store.telemetrySnapshot();
++        const loaded = r.disk.telemetrySnapshot().loaded_total;
+         if (hit.ram) {
+             const b = try r.store.restoreRam(hit.id, s);
+             try testing.expectEqual(@as(u64, 3000), b.vtable.nbytes(b.ptr));
+@@ -118,6 +120,11 @@ fn turn(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32)
+             tier = "disk";
+         }
+         try r.check(s, chat, hit.pos);
++        // Reading pages and bounded blobs is not a successful family resume until its final commit.
++        try testing.expectEqual(resumes.resumes_ram_total, r.store.telemetrySnapshot().resumes_ram_total);
++        try testing.expectEqual(resumes.resumes_nvme_total, r.store.telemetrySnapshot().resumes_nvme_total);
++        try testing.expectEqual(loaded, r.disk.telemetrySnapshot().loaded_total);
++        r.store.recordResume(hit.id, hit.ram);
+         from = @intCast(hit.pos / page);
+     }
+     try s.ensure(ids.len);
+@@ -162,6 +169,14 @@ fn scenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, asy
+     // chat 1's newest turn restores through its two files, bit for bit
+     try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a[0 .. 15 * page]));
+     try testing.expectEqual(@as(u64, 3), st.hits_disk);
++    const restored = r.disk.telemetrySnapshot();
++    try testing.expectEqual(@as(u64, 3), restored.loaded_total);
++    try testing.expectEqual(@as(u64, 8 * page + 3 + 6 * page + 12 * page + 40), restored.loaded_tokens_total);
++    try testing.expectEqual(@as(u64, 3), r.store.telemetrySnapshot().resumes_nvme_total);
++    try testing.expectEqual(@as(u64, 1), r.store.telemetrySnapshot().resumes_ram_total);
++    try testing.expectEqual(@as(u64, 0), restored.restores_active);
++    try testing.expectEqual(@as(u64, 0), restored.writes_pending);
++    try testing.expect(restored.loaded_bytes_total > 0);
+     try trace.appendSlice(gpa, &.{ st.parks, st.delta_parks, st.drops, st.covered_drops, st.hits_ram, st.hits_disk, r.pool.freePages(), r.pool.entry_only });
+     var id = r.store.oldest;
+     while (id != store_mod.none) : (id = r.store.entry(id).extra.newer) for (r.store.entry(id).extra.pages) |pg| try trace.append(gpa, pg);

@@ -9,6 +9,11 @@ if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   source "$_cfg_root/scripts/local.sh"
   for _n in "${!_cfg_env[@]}"; do [[ "${!_n-}" == "${_cfg_env[$_n]}" ]] || export "$_n=${_cfg_env[$_n]}"; done
   unset _cfg_env
+  # Plain local.sh assignments suppress the trim defaults. Export them so
+  # nccl_extra_collect validates and forwards the overrides to both ranks.
+  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO; do
+    [[ -z "${!_n:-}" ]] || export "$_n"
+  done
 fi
 if [[ -f "$_cfg_root/.env" ]]; then
   while IFS= read -r _line || [[ -n "$_line" ]]; do
@@ -101,6 +106,11 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
+# Optional default sampling flags forwarded to `tensorfold-dsv41 serve` (unset: engine defaults)
+TEMPERATURE="${TEMPERATURE:-}"
+TOP_P="${TOP_P:-}"
+TOP_K="${TOP_K:-}"
+MIN_P="${MIN_P:-}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
@@ -117,6 +127,8 @@ FORMS_INPLACE="${FORMS_INPLACE:-1}"
 EXPERT_TOPP="${EXPERT_TOPP-0.85}"
 IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
+# 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
+TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
@@ -124,11 +136,12 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
-SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 # 0 disables the NVMe session tier entirely: TF_DSV41_SESSION_DISK is then not set,
 # the engine opens no disk tier, and an evicted RAM entry is dropped instead of parked.
 # Same shape as sushi --prefix-cache-disk 0|off. The RAM tier (SESSION_RAM_MIB) stays.
 SESSION_DISK="${SESSION_DISK:-1}"
+SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 # Minimum tokens for an entry to be worth spilling (accepts(pos) = pos >= min_tokens).
 # A floor, not a cadence: with SESSION_PERSIST=1 writes happen on keep; this still decides
 # what is worth a file — shorter entries are dropped, never parked (spill service spec P4).
@@ -156,6 +169,8 @@ PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
+# 0119: optional share of the time prefill pieces get while other streams decode (above 0, at most 1; unset = the engine's 0.5)
+PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-}}"
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -184,6 +199,10 @@ DRAFT_ALPHA="${DRAFT_ALPHA:-}"
 DRAFT_BETA="${DRAFT_BETA:-}"
 DRAFT_TOPP="${DRAFT_TOPP:-}"
 PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+PF_MOE_FP8="${PF_MOE_FP8:-0}"
+PF_MOE_BF16_Y="${PF_MOE_BF16_Y:-0}"
+PF_ROUTER_TC="${PF_ROUTER_TC:-0}"
+PF_WS_KEEP="${PF_WS_KEEP:-0}"
 PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
 OWN_PREFILL="${OWN_PREFILL:-1}"
@@ -248,7 +267,9 @@ LOOKUP_MAX_ROWS="${LOOKUP_MAX_ROWS:-${TF_DSV41_MAX_ROWS:-}}"
 PREDICTION="${PREDICTION:-1}"
 PREDICTION_MAX="${PREDICTION_MAX:-65536}"
 VISION="${VISION:-1}"
+# 0: run dsv41-vision on head (default); 1: always on worker over CX7; auto: place on worker when it has >= VISION_AUTO_MARGIN_GIB more available RAM
 VISION_ON_WORKER="${VISION_ON_WORKER:-0}"
+VISION_AUTO_MARGIN_GIB="${VISION_AUTO_MARGIN_GIB:-1.0}"
 VISION_WARMUP="${VISION_WARMUP:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
 VISION_ADDR="${VISION_ADDR:-}"
@@ -268,6 +289,9 @@ ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
+_VISION_IDLE_UNLOAD_EXPLICIT=0
+[[ -n "${VISION_IDLE_UNLOAD_S:-}" ]] && _VISION_IDLE_UNLOAD_EXPLICIT=1
 VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
@@ -310,6 +334,8 @@ ASSETS_DIR="${ASSETS_DIR:-$CACHE_ROOT/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
+PREPARED_ONLY="${PREPARED_ONLY:-0}" # 1: boot from verified prepared images + manifest.json without raw checkpoint shards
+PREPARED_KEY="${PREPARED_KEY:-}"    # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
@@ -460,7 +486,7 @@ dsv41_engine_env() {
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
     "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
+    $( [[ "$PREPARED_ONLY" == 1 ]] && echo "TF_DSV41_PREPARED_ONLY=1" || echo "TF_DSV41_PREPARED_WRITE=1" )
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -482,7 +508,7 @@ dsv41_engine_env() {
     "TF_DSV41_IMAGES=$eff_images"
     "TF_DSV41_BIAS_VL=$eff_bias_vl"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
-    "TENSORFOLD_TOOL_GRAMMAR=0"
+    "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
@@ -553,10 +579,12 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  [[ -z "$PREPARED_KEY" ]] || _out+=("TF_DSV41_PREPARED_KEY=$PREPARED_KEY")
   [[ "$SESSION_DISK" != 1 ]] || _out+=("TF_DSV41_SESSION_DISK=/sessions")
   [[ -z "${TF_DSV41_BOOT_MEASURED:-}" ]] || _out+=("TF_DSV41_BOOT_MEASURED=$TF_DSV41_BOOT_MEASURED")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
+  [[ -z "$PREFILL_SHARE" ]] || _out+=("TF_DSV41_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
   [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
   [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
@@ -590,6 +618,7 @@ dsv41_engine_env() {
   [[ -z "$PREFILL_ROWS" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
+  [[ "$PF_WS_KEEP" != "1" ]] || _out+=("TF_DSV41_PF_WS_KEEP=1")
   [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
   [[ -z "$ROUND_GRAPH_HEAD" ]] || _out+=("TF_DSV41_ROUND_GRAPH_HEAD=$ROUND_GRAPH_HEAD")
   [[ -z "$DEPTH_JOINT" ]] || _out+=("TF_DSV41_DEPTH_JOINT=$DEPTH_JOINT")
@@ -632,6 +661,11 @@ dsv41_engine_env() {
   [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
   [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
   [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
+  [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
+  [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
+  [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
+  [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
+  [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
   [[ -z "$LOOKUP_MAX_ROWS" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
@@ -703,9 +737,17 @@ hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
 
+check_prepared_knobs() {
+  [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+  [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
+    die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+}
+
 model_fingerprint() {
   if [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]]; then
     sha256sum "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" | sha256sum | cut -c1-16
+  elif [[ "$PREPARED_ONLY" == 1 && -f "$MODEL_DIR/config.json" ]]; then
+    sha256sum "$MODEL_DIR/config.json" | cut -c1-16
   else
     echo "missing"
   fi

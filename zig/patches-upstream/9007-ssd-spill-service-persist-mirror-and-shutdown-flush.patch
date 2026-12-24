@@ -79,15 +79,15 @@ index d73f3713..f825842c 100644
          try histogram(w, "spill_write_seconds", "Completed write attempts, including failures; excludes queue time.", &x.write_seconds, &labels);
      }
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index f39c4545..e2ba91e6 100644
+index a79f3ec7..c7a27ea0 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_METRICS_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 125, 76, 45, 56 }, counts);
-+    try t.expectEqual([4]usize{ 126, 78, 48, 56 }, counts);
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 133, 78, 48, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -283,7 +283,7 @@ index 23c45812..cb63cc5b 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
-index 789ad26e..c7a2a953 100644
+index a6f568c7..40674fb3 100644
 --- a/zig/src/families/deepseek_v41/sessions_gpu.zig
 +++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
 @@ -40,6 +40,18 @@ pub const Options = struct {
@@ -363,7 +363,7 @@ index 789ad26e..c7a2a953 100644
          return s;
      }
  
-@@ -585,4 +605,26 @@ pub const Sessions = struct {
+@@ -582,4 +602,26 @@ pub const Sessions = struct {
          };
          return n;
      }
@@ -391,10 +391,10 @@ index 789ad26e..c7a2a953 100644
 +    }
  };
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 6795eb70..5531f604 100644
+index 574527c6..813df854 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -106,6 +106,12 @@ pub const rules = [_]Rule{
+@@ -113,6 +113,12 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
@@ -934,7 +934,7 @@ index fe6d9d7d..4cd073a3 100644
      if (@import("builtin").os.tag == .linux) _ = @import("store_telemetry_linux_test.zig");
  }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index e9664ba3..0c84b740 100644
+index 9c271498..fef205af 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
 @@ -13,6 +13,7 @@ const Disk = disk_mod.Disk;
@@ -1192,7 +1192,7 @@ index e9664ba3..0c84b740 100644
          while (s.pending.items.len > 0) {
              if (try s.settle(s.pending.items[0])) |r| {
                  var rr = r;
-@@ -478,7 +670,12 @@ pub const Store = struct {
+@@ -491,7 +683,12 @@ pub const Store = struct {
          var gone: std.ArrayList(Digest) = .empty;
          defer gone.deinit(s.gpa);
          try d.trim(&gone);

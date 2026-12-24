@@ -1,8 +1,8 @@
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 1661d360..6dcf4395 100644
+index 6d05950d..cde3d1c3 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -507,7 +507,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+@@ -580,7 +580,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
      if (stops_opt.strings.len > 0) request.stop = .{ .ctx = &stop_hook, .check = StopHook.check };
      if (request.drafts) request.copy_codec = copy_codec.of(&srv.text);
      request.return_progress = request.return_progress and sink != null and sink.?.progress != null; // a stream that shows it
@@ -11,8 +11,8 @@ index 1661d360..6dcf4395 100644
      defer box.deinit();
      if (sink != null) request.unread = &box.unread; // a streamed reply's reader can fall behind; a whole one cannot
      const id = srv.next_id.fetchAdd(1, .monotonic);
-@@ -527,6 +527,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
-     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+@@ -600,6 +600,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .suppress_tools = input.suppressesTools(), .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
      gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
      defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
 +    defer srv.metrics.outputFinished(io, &gen.output);
@@ -20,7 +20,7 @@ index 1661d360..6dcf4395 100644
      if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
      const result: Failure!Reply = blk: {
 diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
-index 7f1f6caa..082a7f00 100644
+index a913503b..d34812d9 100644
 --- a/zig/src/server/chat_generation.zig
 +++ b/zig/src/server/chat_generation.zig
 @@ -12,6 +12,7 @@ const tool_ernie = @import("tool_ernie.zig");
@@ -31,7 +31,7 @@ index 7f1f6caa..082a7f00 100644
  const Server = @import("server.zig").Server;
  const Mailbox = @import("mailbox.zig").Mailbox;
  const Cx = @import("errors.zig").Cx;
-@@ -84,6 +85,8 @@ pub const Generation = struct {
+@@ -85,6 +86,8 @@ pub const Generation = struct {
      last_ns: ?i96 = null,
      reason: ?[]const u8 = null, // the server ended the reply (a stop string, the length) before the engine said so
      engine_done: bool = false,
@@ -40,7 +40,7 @@ index 7f1f6caa..082a7f00 100644
      consumed: usize = 0,
      chunk_index: usize = 0,
      lp: ?@import("logprob_parts.zig").Live = null, // the request asked for logprobs: its rows, copied with each round
-@@ -269,11 +272,16 @@ pub const Generation = struct {
+@@ -271,11 +274,16 @@ pub const Generation = struct {
      }
  
      pub fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
@@ -58,7 +58,7 @@ index 7f1f6caa..082a7f00 100644
      }
  
      /// A new prompt progress count to the sink; a client that leaves cancels the reply.
-@@ -292,7 +300,10 @@ pub const Generation = struct {
+@@ -294,7 +302,10 @@ pub const Generation = struct {
      pub fn cancel(g: *Generation) void {
          if (!g.engine_done) g.srv.engine.cancel(g.id);
          g.drain();
@@ -70,7 +70,7 @@ index 7f1f6caa..082a7f00 100644
      }
  
      /// Waits for the engine's own end, so the request it holds may be freed.
-@@ -514,6 +525,8 @@ pub const Generation = struct {
+@@ -529,6 +540,8 @@ pub const Generation = struct {
          try runtime.put(a, "engine", .{ .string = g.srv.info.name });
          try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
          try runtime.put(a, "seconds", .{ .float = @max(0, decode_s) }); // the reply's decode seconds, as tokens_per_second divides them
@@ -80,10 +80,10 @@ index 7f1f6caa..082a7f00 100644
          if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // TF_Q27_PROFILE only
          if (m.stats.memory_version) |v| try runtime.put(a, "memory_version", try json.intValue(a, v)); // --slide only
 diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
-index feb68ed9..d41787f3 100644
+index 2eb16765..82568b2d 100644
 --- a/zig/src/server/cli.zig
 +++ b/zig/src/server/cli.zig
-@@ -191,7 +191,7 @@ pub const flags = [_]Flag{
+@@ -193,7 +193,7 @@ pub const flags = [_]Flag{
  
  /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
  pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
@@ -783,7 +783,7 @@ index 00000000..73e07de3
 +    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, with.written(), "# TYPE tensorfold:telemetry_feature_info gauge"));
 +}
 diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index 2f8f2adb..1d32740e 100644
+index 0e5ac470..02004065 100644
 --- a/zig/src/server/root.zig
 +++ b/zig/src/server/root.zig
 @@ -61,6 +61,7 @@ test {
