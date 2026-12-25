@@ -1,0 +1,75 @@
+Subject: [PATCH] dsv41: 0148 keep a round drafted from the device pick when the request sets top_k
+
+`tryLaunch` starts the next draft pass from the device's pick for requests with
+a top_k of up to 64 and hands the kernel that top_k. `takeDevice` then accepted
+the round only for top_k = 0, so every such pass was thrown away and drafted
+again. Compare the top_k the round drew with, as seed, temperature and top_p.
+
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 8ccca80c..3c026ff9 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -32,6 +32,14 @@ fn resolveTopP(sampled: bool, top_p: f64) f64 {
+     return top_p;
+ }
+ 
++/// Whether a round launched from the device pick drew its drafts with what the ask wants (`top_p` resolved).
++/// `tryLaunch` starts rounds with a top_k of up to 64, so the value it drew with counts, not only 0.
++pub fn drewWith(p: dspark.Params, top_p: f64, fp: @import("dsv41_kernels").sampling.Functions.FullSlotParam) bool {
++    return p.sampled and p.min_p <= 0.0 and fp.top_k >= 0 and p.top_k == @as(u32, @intCast(fp.top_k)) and p.seed == fp.seed and
++        @as(u64, @bitCast(p.temperature)) == @as(u64, @bitCast(fp.temp)) and
++        @as(u64, @bitCast(top_p)) == @as(u64, @bitCast(fp.top_p));
++}
++
+ fn needsNucleus(p: @import("dsv41_kernels").sampling.Functions.FullSlotParam) bool {
+     return p.sampled != 0 and ((p.top_p > 0.0 and p.top_p < 1.0) or (p.top_k > 0 and p.top_k <= 64));
+ }
+@@ -338,13 +346,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+             const a = asks[i];
+             if (a.slot != dl.slots[j] or h[scr_acc + 3 * j + 1] != a.anchor or h[scr_acc + 3 * j + 2] != @as(i64, @intCast(a.start))) ok = false;
+             if (dl.full) {
+-                if (!a.params.sampled or a.params.top_k != 0 or a.params.min_p > 0.0 or
+-                    a.params.seed != dl.full_params[j].seed or
+-                    @as(u64, @bitCast(a.params.temperature)) != @as(u64, @bitCast(dl.full_params[j].temp)) or
+-                    @as(u64, @bitCast(resolveTopP(true, a.params.top_p))) != @as(u64, @bitCast(dl.full_params[j].top_p)))
+-                {
+-                    ok = false;
+-                }
++                if (!drewWith(a.params, resolveTopP(true, a.params.top_p), dl.full_params[j])) ok = false;
+             }
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 2181ac5e..286e4cf5 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -292,3 +292,29 @@ test "the slot passes' device start: ds_accept_rows / ds_stage_rows over the pla
+         try testing.expectEqualSlices(i32, want32[0..l32], got32[0..l32]);
+     }
+ }
++
++test "a round launched from the device pick is taken for the sampling it drew with, top_k included, and for no other" {
++    const drewWith = @import("dspark_slots_device.zig").drewWith;
++    const Drawn = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
++    for ([_]u32{ 0, 1, 20, 64 }) |k| {
++        const p: dsk.Params = .{ .seed = 7, .pos0 = 1, .top_k = k, .sampled = true, .temperature = 0.7, .top_p = 0.95 };
++        const fp: Drawn = .{ .seed = 7, .temp = 0.7, .top_p = 0.95, .sampled = 1, .top_k = @intCast(k) };
++        try testing.expect(drewWith(p, 0.95, fp));
++        var q = p;
++        q.top_k = k + 1;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.seed = 8;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.temperature = 1.0;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.min_p = 0.05;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.sampled = false;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        try testing.expect(!drewWith(p, 1.0, fp));
++    }
++}
