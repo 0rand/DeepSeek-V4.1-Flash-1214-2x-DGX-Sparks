@@ -11,10 +11,10 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0135`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0135`, `0148`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 134 CUDA/Zig patches (`zig/patches-upstream/0001`–`0135`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0), plus our 7-patch telemetry/spill layer (`9001`-`9007`) applied on top (**141 patches total**).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 135 CUDA/Zig patches (`zig/patches-upstream/0001`–`0135`, `0148`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0), plus our 7-patch telemetry/spill layer (`9001`-`9007`) applied on top (**142 patches total**).
 - **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving **`~7.8–11.5 GiB` free RAM per Spark after load** in upstream's v1.5.2 measurements (including GPU vision sidecar, with `v1.5.2` memory reclaim defaults; measure our Sparks separately).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
@@ -53,8 +53,8 @@ boot are the next step (handover to Aegathe on Uno's inference).
   `PREPARED_ONLY`/`PREPARED_KEY`, `VISION_ADAPTIVE_TOKENS`, pread shard load,
   multi-stage BuildKit Dockerfile, CUDA graph capture resilience (`0134`) and
   prompt-window prefetch join (`0135`).
-- **Patch layer:** 134 upstream (`0001`–`0135`) + our `9001`–`9007` = **141**;
-  fresh `TF_REF` replay **141/141, 0 rejects**; env rule tuple re-measured
+- **Patch layer:** 135 upstream (`0001`–`0135`, `0148`) + our `9001`–`9007` = **142**;
+  fresh `TF_REF` replay **142/142, 0 rejects**; env rule tuple re-measured
   **`{133, 78, 48, 57}`** (upstream base `{132, 75, 45, 55}`; pre-merge fork
   `{126, 78, 48, 56}`), negative control failed 31/32 with a planted wrong value.
 - **Offline tests:** `test-dsv41-env-host` 32/32; `test-sessions` 65/65;
@@ -95,6 +95,7 @@ boot are the next step (handover to Aegathe on Uno's inference).
   (`spill_persist_parks_total=2`, `session_evictions_total=0`). Caveat:
   `./start.sh restart` hits the known rank-1 `AddressInUse` race (recovered via
   stop → 60 s → start); benchy pp figure cache-contaminated.
+- **Patch `0148` (Aegathe, 2026-12-25):** upstream [PR #334](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/334) fix (independently confirmed in [issue #335](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/335)) — `takeDevice` now accepts device-drafted rounds for `top_k` 1–64 instead of dropping and re-running them. Image `tensorfold-dsv41:dsv41-mul1-tp2-b725e65a01c7` (142/142 patches, 0 rejects), live on Cave. `top_k=20` prose 33.36 → 30.97 ms/round (-7.2%), code 36.16 → 33.68 (-6.9%); `top_k=65` control unchanged; all fixed-seed reply hashes identical; shutdown `slot drafts:` unused 87,491 → 0. Full A/B: [TEST-REPORT-0148.md](TEST-REPORT-0148.md).
 
 ---
 
@@ -183,7 +184,7 @@ cp scripts/local.sh.example scripts/local.sh
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-./scripts/prepare.sh   # builds Docker image (0001-0135 + 9001-9007; 141 patches total), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0135 + 0148 + 9001-9007; 142 patches total), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 
 # Or serve the DERISKED EXL3 variant (reuses the same packed Engram shards):
@@ -436,7 +437,7 @@ scripts/fleet-doctor.py      2-Spark live health, RoCE, thermal, and image/env p
 scripts/weights-integrity.py fast/full SHA-256 manifest generator and verifier across both Sparks
 scripts/hang-capture.sh      two-node hang diagnostic bundle collector
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/        patches 0001-0135 upstream + 9001-9007 telemetry/spill (141 total), onto ashhart/TensorFold @ 83b5b7f1
+zig/patches-upstream/        patches 0001-0135 + 0148 upstream + 9001-9007 telemetry/spill (142 total), onto ashhart/TensorFold @ 83b5b7f1
 observability/               Prometheus scrape config, recording/alert rules, optional collectors
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar + metrics + truncated-JPEG recovery
 tools/                       canonical checklib/exact/spill/KV selftest, bench.py, validate.py, smoke.py, exact.py, needle.py
